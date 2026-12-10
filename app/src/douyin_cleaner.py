@@ -65,22 +65,27 @@ _EXTRACT_UNSEEN_COMMENTS_JS = """
     const results = [];
 
     for (const textEl of textNodes) {
-        // 向上定位只包裹这一条评论（含 username 与 operations）的行容器
+        // 向上定位完整包裹单条评论顶层容器（div.container-*，需同时包住左侧 .douyin-creator-interactive-checkbox、昵称与操作栏）
         let row = textEl.parentElement;
+        let bestRow = null;
         while (row && row !== document.body) {
-            const hasOps = !!row.querySelector('[class*="operations-"]');
-            const hasUser = !!row.querySelector('[class*="username-"]');
             const textCount = row.querySelectorAll('[class*="comment-content-text-"]').length;
             if (textCount > 1) {
-                // 若遇到父评论包裹了子回复容器，退回窄容器
-                row = textEl.parentElement;
                 break;
             }
+            const hasOps = !!row.querySelector('[class*="operations-"]');
+            const hasUser = !!row.querySelector('[class*="username-"]');
+            const hasCheckbox = !!row.querySelector('.douyin-creator-interactive-checkbox, input[type="checkbox"]');
             if (hasOps && hasUser) {
-                break;
+                bestRow = row;
+                if (hasCheckbox) {
+                    // 已找到包含左侧复选框的最外层单条容器 (container-sXKyMs)
+                    break;
+                }
             }
             row = row.parentElement;
         }
+        row = bestRow;
         if (!row || row === document.body) continue;
         if (row.getAttribute('data-agy-seen') === '1') continue;
 
@@ -304,137 +309,178 @@ class DouyinCommentCleaner:
         except Exception:
             return ""
 
-    def _has_batch_manage_button(self, page: Page) -> bool:
-        """检测当前账号/页面是否具备图 2 右侧的『批量管理』按钮."""
+    def _is_in_batch_mode(self, page: Page) -> bool:
+        """检测页面当前是否已处于『批量管理』展开态（顶栏出现『退出批量管理』按钮）."""
         try:
-            loc = page.get_by_text("批量管理", exact=True)
-            for i in range(loc.count()):
-                if loc.nth(i).is_visible():
+            loc = page.locator("button.douyin-creator-interactive-button:has-text('退出批量管理')")
+            if loc.count() > 0 and loc.first.is_visible():
+                return True
+            txt_loc = page.get_by_text("退出批量管理", exact=False)
+            return txt_loc.count() > 0 and txt_loc.first.is_visible()
+        except Exception:
+            return False
+
+    def _has_batch_manage_button(self, page: Page) -> bool:
+        """检测当前账号/页面是否具备『批量管理』能力."""
+        if self._is_in_batch_mode(page):
+            return True
+        try:
+            loc = page.locator("button.douyin-creator-interactive-button:has-text('批量管理')")
+            if loc.count() > 0 and loc.first.is_visible():
+                return True
+            loc2 = page.get_by_text("批量管理", exact=True)
+            for i in range(loc2.count()):
+                if loc2.nth(i).is_visible():
                     return True
         except Exception:
             pass
         return False
 
-    def batch_delete_via_toolbar(
+    def _enter_batch_mode(self, page: Page) -> bool:
+        """先点击右上角『批量管理』进入多选状态."""
+        if self._is_in_batch_mode(page):
+            return True
+        try:
+            page.evaluate("window.scrollTo({ top: 0, behavior: 'smooth' })")
+            human_delay(0.4, 0.8)
+            btn = page.locator("button.douyin-creator-interactive-button:has-text('批量管理')").first
+            if btn.count() == 0 or not btn.is_visible():
+                btn = page.get_by_text("批量管理", exact=True).first
+            if btn.count() > 0 and btn.is_visible():
+                btn.click()
+                human_delay(0.8, 1.3)
+                return self._is_in_batch_mode(page)
+        except Exception as exc:
+            logger.debug("点击批量管理按钮异常: %s", exc)
+        return False
+
+    def _exit_batch_mode(self, page: Page) -> None:
+        """完成当前作品清理后点击『退出批量管理』."""
+        if not self._is_in_batch_mode(page):
+            return
+        try:
+            page.evaluate("window.scrollTo({ top: 0, behavior: 'smooth' })")
+            human_delay(0.4, 0.7)
+            btn = page.locator("button.douyin-creator-interactive-button:has-text('退出批量管理')").first
+            if btn.count() > 0 and btn.is_visible():
+                btn.click()
+                human_delay(0.5, 0.9)
+        except Exception:
+            pass
+
+    def _clear_checked_boxes(self, page: Page) -> None:
+        """确保新一轮勾选前没有残留的已选复选框（防止超过单次 20 条上限）."""
+        try:
+            checked = page.locator(".douyin-creator-interactive-checkbox-checked")
+            cnt = checked.count()
+            for _ in range(min(cnt, 25)):
+                first_chk = page.locator(".douyin-creator-interactive-checkbox-checked").first
+                if first_chk.count() > 0 and first_chk.is_visible():
+                    first_chk.scroll_into_view_if_needed()
+                    first_chk.click()
+                    time.sleep(0.15)
+        except Exception:
+            pass
+
+    def execute_batch_20_delete(
         self,
         page: Page,
-        to_delete: List[ReviewDecision],
+        chunk: List[ReviewDecision],
     ) -> tuple[List[ReviewDecision], str]:
-        """针对支持『批量管理』的账号（图 2）：一键开启多选 -> 批量勾选水贴（单批最多 20 条）-> 批量删除."""
-        confirmed_deleted: List[ReviewDecision] = []
-        if not to_delete:
-            return confirmed_deleted, ""
+        """执行单批（最多 20 条）多选批量删除：
+        确保处于批量管理态 -> 依次勾选目标水贴左侧复选框 -> 滚回顶栏点击『删除』 -> 弹窗点击『删除』确认 -> 校验真实移除。
+        """
+        if not chunk:
+            return [], ""
 
-        for start in range(0, len(to_delete), 20):
-            chunk = to_delete[start : start + 20]
-            # 1. 若尚未处于多选态，点击「批量管理」展开每行左侧的 .douyin-creator-interactive-checkbox
-            first_row_id = chunk[0].comment.index_on_page
-            first_cb = page.locator(
-                f"[data-agy-row-id='{first_row_id}'] .douyin-creator-interactive-checkbox, "
-                f"[data-agy-row-id='{first_row_id}'] [class*='checkbox']"
-            ).first
-            cb_visible = False
+        batch_items = chunk[:20]
+        if not self._enter_batch_mode(page):
+            return [], "未能进入批量管理模式"
+
+        self._clear_checked_boxes(page)
+
+        checked_decisions: List[ReviewDecision] = []
+        for pos, d in enumerate(batch_items, start=1):
+            rid = d.comment.index_on_page
+            row_loc = page.locator(f"[data-agy-row-id='{rid}']").first
+            if row_loc.count() == 0:
+                continue
+            cb = row_loc.locator(".douyin-creator-interactive-checkbox").first
+            if cb.count() == 0:
+                continue
             try:
-                cb_visible = first_cb.count() > 0 and first_cb.is_visible()
-            except Exception:
-                cb_visible = False
-
-            if not cb_visible:
-                bm_btn = page.get_by_text("批量管理", exact=True)
-                clicked_bm = False
-                for i in range(bm_btn.count()):
-                    if bm_btn.nth(i).is_visible():
-                        bm_btn.nth(i).click()
-                        clicked_bm = True
-                        human_delay(0.8, 1.4)
-                        break
-                if not clicked_bm:
-                    return confirmed_deleted, "未找到可见的批量管理入口"
-
-            # 2. 依次勾选本批所有待删水贴的复选框
-            checked_decisions: List[ReviewDecision] = []
-            for idx_pos, d in enumerate(chunk, start=1):
-                rid = d.comment.index_on_page
-                row_loc = page.locator(f"[data-agy-row-id='{rid}']").first
-                if row_loc.count() == 0:
-                    continue
-                box = row_loc.locator(
-                    ".douyin-creator-interactive-checkbox, .semi-checkbox, [role='checkbox'], input[type='checkbox']"
-                ).first
-                if box.count() > 0:
-                    try:
-                        box.scroll_into_view_if_needed()
-                        is_checked = box.evaluate(
-                            """el => el.className.includes('checked') && !el.className.includes('unChecked')
-                                     || el.getAttribute('aria-checked') === 'true'"""
-                        )
-                        if not is_checked:
-                            box.click(force=True)
-                            if idx_pos % 5 == 0:
-                                human_delay(0.55, 1.1)
-                            else:
-                                human_delay(0.18, 0.38)
-                        checked_decisions.append(d)
-                    except Exception:
-                        continue
-
-            if not checked_decisions:
+                cb.scroll_into_view_if_needed()
+                human_delay(0.12, 0.25)
+                already = cb.evaluate("el => el.className.includes('douyin-creator-interactive-checkbox-checked')")
+                if not already:
+                    cb.click()
+                    human_delay(0.18, 0.36)
+                    already = cb.evaluate("el => el.className.includes('douyin-creator-interactive-checkbox-checked')")
+                    if not already:
+                        # 兜底点击内部 input
+                        inp = cb.locator("input[type='checkbox']").first
+                        if inp.count() > 0:
+                            inp.click(force=True)
+                            human_delay(0.15, 0.3)
+                            already = cb.evaluate("el => el.className.includes('douyin-creator-interactive-checkbox-checked')")
+                if already:
+                    checked_decisions.append(d)
+                    if pos % 6 == 0:
+                        human_delay(0.45, 0.9)
+            except Exception as exc:
+                logger.debug("勾选第 %d 条复选框跳过: %s", pos, exc)
                 continue
 
-            # 3. 点击批量操作栏的「批量删除 / 删除所选 / 删除」按钮
-            human_delay(0.5, 1.0)
-            clicked_del_bar = False
-            for btn_label in ("批量删除", "删除所选", "删除已选"):
-                b_loc = page.get_by_text(btn_label, exact=False)
-                for i in range(b_loc.count()):
-                    if b_loc.nth(i).is_visible():
-                        b_loc.nth(i).click()
-                        clicked_del_bar = True
-                        break
-                if clicked_del_bar:
-                    break
+        if not checked_decisions:
+            return [], ""
 
-            if not clicked_del_bar:
-                # 兼容按钮仅写着“删除”或“删除 (N)”的顶部/底部批量栏 button
-                btns = page.locator("button").filter(has_text="删除")
-                for i in range(btns.count()):
-                    b = btns.nth(i)
-                    if b.is_visible() and "作品" not in (b.inner_text() or ""):
-                        b.click()
-                        clicked_del_bar = True
-                        break
+        # 滚回页面最上方，点击「退出批量管理」左侧的工具栏「删除」按钮
+        page.evaluate("window.scrollTo({ top: 0, behavior: 'smooth' })")
+        human_delay(0.75, 1.25)
 
-            if not clicked_del_bar:
-                return confirmed_deleted, "进入批量管理后未匹配到批量删除按钮，已降级单条模式"
+        top_del_btn = page.locator(
+            "button.douyin-creator-interactive-button:has-text('删除'):not([disabled])"
+        ).first
+        if top_del_btn.count() == 0 or not top_del_btn.is_visible():
+            return [], "顶栏『删除』按钮未激活或不可见"
 
-            human_delay(0.7, 1.2)
-            confirm_btn = page.locator(
-                ".douyin-creator-interactive-modal button:has-text('确定'), "
-                "[role='dialog'] button:has-text('确定')"
-            ).last
-            if confirm_btn.count() > 0 and confirm_btn.is_visible():
-                confirm_btn.click()
+        top_del_btn.click()
+        human_delay(0.8, 1.3)
 
-            human_delay(1.8, 2.8)
+        # 批量删除确认弹窗标题为“批量删除 / 确定删除选择的 X 条评论吗？”，确认按钮文字为“删除”（兜底“确定”）
+        modal = page.locator(".douyin-creator-interactive-modal, [role='dialog']").last
+        if modal.count() == 0 or not modal.is_visible():
+            return [], "点击顶栏删除后未弹出批量删除确认框"
+
+        confirm_btn = modal.locator("button").filter(has_text="删除").last
+        if confirm_btn.count() == 0 or not confirm_btn.is_visible():
+            confirm_btn = modal.locator("button").filter(has_text="确定").last
+        if confirm_btn.count() == 0 or not confirm_btn.is_visible():
+            return [], "未找到批量确认弹窗中的『删除/确定』按钮"
+
+        first_rid = checked_decisions[0].comment.index_on_page
+        confirm_btn.click()
+
+        # 等待最多 3.8 秒，校验无错误 Toast 且已选中的水贴节点真正从 DOM 中移除
+        deadline = time.time() + 3.8
+        while time.time() < deadline:
+            time.sleep(0.4)
             err_toast = self._detect_delete_error_toast(page)
             if err_toast:
-                return confirmed_deleted, err_toast
+                return [], err_toast
+            if page.locator(f"[data-agy-row-id='{first_rid}']").count() == 0:
+                human_delay(1.0, 1.8)
+                return checked_decisions, ""
 
-            confirmed_deleted.extend(checked_decisions)
-
-        # 退出批量管理态以便继续正常滚动加载
-        for exit_txt in ("退出批量", "取消批量", "完成", "退出管理"):
-            ex_loc = page.get_by_text(exit_txt, exact=False)
-            for i in range(ex_loc.count()):
-                if ex_loc.nth(i).is_visible():
-                    ex_loc.nth(i).click()
-                    human_delay(0.4, 0.8)
-                    break
-
-        return confirmed_deleted, ""
+        err_toast = self._detect_delete_error_toast(page)
+        if err_toast:
+            return [], err_toast
+        if page.locator(f"[data-agy-row-id='{first_rid}']").count() > 0:
+            return [], "点击确认后评论节点仍未消失（可能触发接口限流）"
+        return checked_decisions, ""
 
     def delete_single_comment(self, page: Page, decision: ReviewDecision) -> tuple[bool, str]:
-        """单条拟人删除并严格校验是否真实从 DOM 移除（若提示『服务器打瞌睡了』则判定为失败不虚记）."""
+        """单条拟人删除并严格校验是否真实从 DOM 移除（仅用于无批量管理权限的普通号兜底）."""
         row_id = decision.comment.index_on_page
         row_loc = page.locator(f"[data-agy-row-id='{row_id}']").first
         if row_loc.count() == 0:
@@ -462,7 +508,6 @@ class DouyinCommentCleaner:
 
             confirm_btn.click()
 
-            # 等待最多 2.6 秒，同时检测错误 Toast 与评论行是否真正从 DOM 消失
             deadline = time.time() + 2.6
             while time.time() < deadline:
                 time.sleep(0.35)
@@ -483,8 +528,7 @@ class DouyinCommentCleaner:
             return False, str(exc)
 
     def _clean_current_work_stream(self, page: Page, work_title: str, max_batches: int, summary: RunSummary) -> None:
-        """在当前作品评论流中拟人滚动加载、分批送审并逐条拟人删除水贴."""
-        # 切换作品后先清除可能残留的标记
+        """在当前作品评论流中：先点『批量管理』-> 下拉扫描攒满 20 条水贴 -> 一次性勾选并点顶栏『删除』."""
         try:
             page.evaluate(
                 """() => {
@@ -503,159 +547,199 @@ class DouyinCommentCleaner:
         total_seen_rows = 0
         consecutive_cached_old = 0
         consecutive_del_failures = 0
+        pending_batch_queue: List[ReviewDecision] = []
+        abort_work = False
 
         self._ensure_newest_sort(page)
         has_batch_ui = self._has_batch_manage_button(page)
-        if has_batch_ui:
-            logger.info("✨ 检测到当前账号支持『批量管理』模式，将优先采用批量勾选快速删除！")
+        if has_batch_ui and not summary.dry_run:
+            if self._enter_batch_mode(page):
+                logger.info("✨ 已开启『批量管理』多选模式：将攒满最多 20 条水贴后一次性批量勾选删除！")
+            else:
+                has_batch_ui = False
 
-        for batch_no in range(1, max_batches + 1):
-            if self._reached_delete_cap(summary):
-                logger.info(
-                    "🛡️ 本轮累计删除已达安全上限 (%d 条)，主动停手保护账号，剩余水贴下轮继续。",
-                    self.cfg.cleaner.max_deletes_per_cycle,
-                )
-                break
+        def _flush_pending_batch(force_all: bool = False) -> bool:
+            """将队列中攒够 20 条（或收尾时剩余不足 20 条）的水贴执行批量勾选删除. 返回 False 表示触发熔断需中止."""
+            nonlocal deleted_in_work, has_batch_ui, abort_work
+            while pending_batch_queue and (len(pending_batch_queue) >= 20 or force_all):
+                if self._reached_delete_cap(summary):
+                    pending_batch_queue.clear()
+                    return False
 
-            if self.browser_mgr.detect_security_challenge(page):
-                self.browser_mgr.ensure_ready_on_comment_page(page)
-
-            self._simulate_human_reading(page)
-            self._expand_visible_replies(page)
-
-            extracted = page.evaluate(
-                _EXTRACT_UNSEEN_COMMENTS_JS,
-                {"workTitle": work_title, "startSeq": seq},
-            ) or {"items": [], "nextSeq": seq}
-            seq = int(extracted.get("nextSeq", seq))
-            raw_list = extracted.get("items") or []
-
-            new_comments: List[CommentItem] = [
-                CommentItem(
-                    index_on_page=int(item["index_on_page"]),
-                    work_title=str(item["work_title"]),
-                    user_name=str(item["user_name"]),
-                    content=str(item["content"]),
-                    publish_time=str(item.get("publish_time", "")),
-                    is_author=bool(item.get("is_author", False)),
-                    is_pinned=bool(item.get("is_pinned", False)),
-                )
-                for item in raw_list
-            ]
-
-            if not new_comments:
-                if empty_scrolls >= 2:
-                    logger.info("《%s》已滚动到底部无更多新评论（共扫描 %d 条评论）。", work_title, total_seen_rows)
-                    break
-                empty_scrolls += 1
-                page.evaluate("window.scrollTo({ top: document.body.scrollHeight, behavior: 'smooth' })")
-                page.mouse.wheel(0, random.randint(900, 1400))
-                human_delay(1.8, 2.8)
-                continue
-
-            empty_scrolls = 0
-            total_seen_rows += len(new_comments)
-            logger.info("《%s》第 %d 批：新加载 %d 条评论（累计 %d 条），开始双层漏斗判定...", work_title, batch_no, len(new_comments), total_seen_rows)
-            decisions = self.filter_engine.evaluate_page_comments(new_comments, summary)
-
-            # 计算增量水位线：非置顶评论连续命中历史已审缓存 (CACHE_KEEP) 达到阈值即说明下方全为老评论
-            hit_watermark = False
-            watermark_n = self.cfg.cleaner.incremental_stop_threshold
-            for d in decisions:
-                if d.comment.is_pinned:
-                    continue
-                if d.source == "CACHE_KEEP":
-                    consecutive_cached_old += 1
-                    if self.cfg.cleaner.incremental_stop_enabled and consecutive_cached_old >= watermark_n:
-                        hit_watermark = True
-                else:
-                    consecutive_cached_old = 0
-
-            to_delete = [d for d in decisions if d.action == "DELETE"]
-
-            if to_delete and not summary.dry_run:
                 cap = self.cfg.cleaner.max_deletes_per_cycle
+                max_take = 20
                 if cap > 0:
-                    to_delete = to_delete[: max(0, cap - summary.actual_deleted_count)]
+                    max_take = min(20, max(0, cap - summary.actual_deleted_count))
+                if max_take <= 0:
+                    pending_batch_queue.clear()
+                    return False
 
-                actually_deleted_now: List[ReviewDecision] = []
-                use_single_fallback = not has_batch_ui
+                chunk = pending_batch_queue[:max_take]
+                del pending_batch_queue[:max_take]
 
-                # 优先使用图 2 的「批量管理」一次性批量勾选删除
-                if has_batch_ui and to_delete:
-                    batch_done, batch_err = self.batch_delete_via_toolbar(page, to_delete)
-                    if batch_done:
-                        actually_deleted_now.extend(batch_done)
-                        summary.actual_deleted_count += len(batch_done)
-                        deleted_in_work += len(batch_done)
-                        logger.info("🗑️ [批量管理] 已一次性成功批量删除水贴 %d 条！", len(batch_done))
-                    if batch_err:
-                        if "服务器打瞌睡了" in batch_err or "频繁" in batch_err:
-                            logger.error("⚠️ 抖音批量删除接口返回「%s」，为保护账号已暂停本作品继续删除。", batch_err)
-                            self.filter_engine.store.log_deleted_decisions(actually_deleted_now, dry_run=False)
-                            break
-                        logger.warning("批量模式提示「%s」，自动切换为单条拟人删除兜底...", batch_err)
-                        has_batch_ui = False
-                        use_single_fallback = True
+                done_list, err_msg = self.execute_batch_20_delete(page, chunk)
+                if done_list:
+                    summary.actual_deleted_count += len(done_list)
+                    deleted_in_work += len(done_list)
+                    self.filter_engine.store.log_deleted_decisions(done_list, dry_run=False)
+                    logger.info(
+                        "🗑️ [批量管理] 本次成功批量删除 %d 条水贴（本轮累计已删 %d 条）！",
+                        len(done_list),
+                        summary.actual_deleted_count,
+                    )
+                    human_delay(1.2, 2.4)
+                if err_msg:
+                    logger.error("⚠️ 批量删除未能完成：%s", err_msg)
+                    if "服务器打瞌睡了" in err_msg or "频繁" in err_msg or "限流" in err_msg:
+                        abort_work = True
+                        pending_batch_queue.clear()
+                        return False
+            return True
 
-                # 单条拟人删除模式（带真实 DOM 移除校验与“服务器打瞌睡”连续失败熔断）
-                if use_single_fallback:
-                    circuit_broken = False
-                    for d in to_delete:
-                        if self._reached_delete_cap(summary):
-                            break
-                        ok, err_reason = self.delete_single_comment(page, d)
-                        if ok:
-                            consecutive_del_failures = 0
-                            actually_deleted_now.append(d)
-                            summary.actual_deleted_count += 1
-                            deleted_in_work += 1
-                            logger.info(
-                                "🗑️ 已确认删除水贴 [%d]: @%s「%s」(%s)",
-                                summary.actual_deleted_count,
-                                d.comment.user_name,
-                                d.comment.content[:28],
-                                d.reason,
-                            )
-                            if deleted_in_work % random.randint(4, 6) == 0:
-                                human_delay(2.5, 4.5)
-                        else:
-                            consecutive_del_failures += 1
-                            logger.warning(
-                                "❌ 删除未成功（未计入已删除）@%s「%s」-> 原因: %s",
-                                d.comment.user_name,
-                                d.comment.content[:20],
-                                err_reason,
-                            )
-                            if consecutive_del_failures >= 2:
-                                logger.error(
-                                    "🛑 连续 %d 次删除失败（%s），触发防风控熔断，停止本作品后续删除点击！",
-                                    consecutive_del_failures,
+        try:
+            for batch_no in range(1, max_batches + 1):
+                if abort_work or self._reached_delete_cap(summary):
+                    if self._reached_delete_cap(summary):
+                        logger.info(
+                            "🛡️ 本轮累计删除已达安全上限 (%d 条)，主动停手保护账号，剩余水贴下轮继续。",
+                            self.cfg.cleaner.max_deletes_per_cycle,
+                        )
+                    break
+
+                if self.browser_mgr.detect_security_challenge(page):
+                    self.browser_mgr.ensure_ready_on_comment_page(page)
+
+                self._simulate_human_reading(page)
+                if not has_batch_ui:
+                    self._expand_visible_replies(page)
+
+                extracted = page.evaluate(
+                    _EXTRACT_UNSEEN_COMMENTS_JS,
+                    {"workTitle": work_title, "startSeq": seq},
+                ) or {"items": [], "nextSeq": seq}
+                seq = int(extracted.get("nextSeq", seq))
+                raw_list = extracted.get("items") or []
+
+                new_comments: List[CommentItem] = [
+                    CommentItem(
+                        index_on_page=int(item["index_on_page"]),
+                        work_title=str(item["work_title"]),
+                        user_name=str(item["user_name"]),
+                        content=str(item["content"]),
+                        publish_time=str(item.get("publish_time", "")),
+                        is_author=bool(item.get("is_author", False)),
+                        is_pinned=bool(item.get("is_pinned", False)),
+                    )
+                    for item in raw_list
+                ]
+
+                if not new_comments:
+                    if empty_scrolls >= 2:
+                        logger.info("《%s》已滚动到底部无更多新评论（共扫描 %d 条评论）。", work_title, total_seen_rows)
+                        break
+                    empty_scrolls += 1
+                    page.evaluate("window.scrollTo({ top: document.body.scrollHeight, behavior: 'smooth' })")
+                    page.mouse.wheel(0, random.randint(900, 1400))
+                    human_delay(1.8, 2.8)
+                    continue
+
+                empty_scrolls = 0
+                total_seen_rows += len(new_comments)
+                logger.info(
+                    "《%s》第 %d 批：新加载 %d 条评论（累计 %d 条），开始双层漏斗判定...",
+                    work_title,
+                    batch_no,
+                    len(new_comments),
+                    total_seen_rows,
+                )
+                decisions = self.filter_engine.evaluate_page_comments(new_comments, summary)
+
+                hit_watermark = False
+                watermark_n = self.cfg.cleaner.incremental_stop_threshold
+                for d in decisions:
+                    if d.comment.is_pinned:
+                        continue
+                    if d.source == "CACHE_KEEP":
+                        consecutive_cached_old += 1
+                        if self.cfg.cleaner.incremental_stop_enabled and consecutive_cached_old >= watermark_n:
+                            hit_watermark = True
+                    else:
+                        consecutive_cached_old = 0
+
+                to_delete = [d for d in decisions if d.action == "DELETE"]
+
+                if to_delete and not summary.dry_run:
+                    if has_batch_ui:
+                        pending_batch_queue.extend(to_delete)
+                        cap = self.cfg.cleaner.max_deletes_per_cycle
+                        remain_cap = (cap - summary.actual_deleted_count) if cap > 0 else 999999
+                        # 攒满 20 条（或已触达本轮剩余删除配额）时立即一次性批量勾选删除！
+                        if len(pending_batch_queue) >= 20 or len(pending_batch_queue) >= remain_cap:
+                            if not _flush_pending_batch(force_all=False):
+                                break
+                    else:
+                        # 无批量管理权限的普通号：走单条拟人删除兜底
+                        actually_deleted_now: List[ReviewDecision] = []
+                        circuit_broken = False
+                        for d in to_delete:
+                            if self._reached_delete_cap(summary):
+                                break
+                            ok, err_reason = self.delete_single_comment(page, d)
+                            if ok:
+                                consecutive_del_failures = 0
+                                actually_deleted_now.append(d)
+                                summary.actual_deleted_count += 1
+                                deleted_in_work += 1
+                                logger.info(
+                                    "🗑️ 已确认删除水贴 [%d]: @%s「%s」(%s)",
+                                    summary.actual_deleted_count,
+                                    d.comment.user_name,
+                                    d.comment.content[:28],
+                                    d.reason,
+                                )
+                                if deleted_in_work % random.randint(4, 6) == 0:
+                                    human_delay(2.5, 4.5)
+                            else:
+                                consecutive_del_failures += 1
+                                logger.warning(
+                                    "❌ 删除未成功（未计入已删除）@%s「%s」-> 原因: %s",
+                                    d.comment.user_name,
+                                    d.comment.content[:20],
                                     err_reason,
                                 )
-                                circuit_broken = True
-                                break
+                                if consecutive_del_failures >= 2:
+                                    logger.error(
+                                        "🛑 连续 %d 次删除失败（%s），触发防风控熔断，停止本作品后续删除点击！",
+                                        consecutive_del_failures,
+                                        err_reason,
+                                    )
+                                    circuit_broken = True
+                                    break
+                        if actually_deleted_now:
+                            self.filter_engine.store.log_deleted_decisions(actually_deleted_now, dry_run=False)
+                        if circuit_broken:
+                            break
 
-                    if actually_deleted_now:
-                        self.filter_engine.store.log_deleted_decisions(actually_deleted_now, dry_run=False)
-                    if circuit_broken:
-                        break
-                elif actually_deleted_now:
-                    self.filter_engine.store.log_deleted_decisions(actually_deleted_now, dry_run=False)
+                if hit_watermark:
+                    logger.info(
+                        "⚡ 增量极速扫描命中：《%s》已连续遇到 %d 条上次审过的历史老评论，新增评论已全部处理完毕，提前结束！",
+                        work_title,
+                        watermark_n,
+                    )
+                    break
 
-            if hit_watermark:
-                logger.info(
-                    "⚡ 增量极速扫描命中：《%s》已连续遇到 %d 条上次审过的历史老评论，新增评论已全部处理完毕，提前结束！",
-                    work_title,
-                    watermark_n,
-                )
-                break
+                # 平滑滚至页面底部触发懒加载下一批 10 条评论
+                page.evaluate("window.scrollTo({ top: document.body.scrollHeight, behavior: 'smooth' })")
+                human_delay(0.4, 0.8)
+                page.mouse.wheel(0, random.randint(850, 1250))
+                human_delay(1.8, 2.8)
 
-            # 拟人平滑滚至底部触发懒加载下一批评论
-            page.evaluate("window.scrollTo({ top: document.body.scrollHeight, behavior: 'smooth' })")
-            human_delay(0.4, 0.8)
-            page.mouse.wheel(0, random.randint(800, 1200))
-            human_delay(1.8, 2.8)
+            # 循环结束（到底 / 触及水位线 / 达到批次上限）时，把队列里剩余不足 20 条的水贴一并批量删干净！
+            if pending_batch_queue and not summary.dry_run and not abort_work:
+                _flush_pending_batch(force_all=True)
+        finally:
+            if has_batch_ui and not summary.dry_run:
+                self._exit_batch_mode(page)
 
     def run_once(
         self,
