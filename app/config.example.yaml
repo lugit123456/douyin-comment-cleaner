@@ -1,0 +1,137 @@
+# ==============================================================================
+# 抖音创作者中心 - 投流作品 AI 智能清评 Agent 配置文件
+# 支持 macOS 与 Windows 双平台运行（请保持 UTF-8 编码保存）
+# ==============================================================================
+
+# 1. 目标清理作品配置（指定 1~2 条正在投流的作品）
+target_works:
+  # 填入作品标题中包含的关键词（建议填前 5~10 个字，能唯一匹配到该视频即可）
+  - title_keyword: "示例投流作品标题一"
+    enabled: true
+  - title_keyword: "示例投流作品标题二"
+    enabled: false
+
+# 2. 扫描与运行模式配置
+cleaner:
+  # 扫描模式：
+  #   "stream"  - 【默认推荐】模式 A：选中作品后直接逐页扫描最新评论流，配合本地缓存 + AI 识别
+  #   "keyword" - 模式 B：选中作品后，在搜索框依次输入下方关键词逐个搜索清理
+  scan_mode: "stream"
+
+  # 试运行开关（重要！）：
+  #   true  - 仅扫描、调用规则与大模型判定、生成 CSV 报表与飞书通知，【不真正点击删除】
+  #   false - 正式运行，自动勾选水贴并执行批量删除（对应网页端「开启删除评论功能」）
+  dry_run: true
+
+  # 网页后台启动后是否自动按频率执行定时巡检
+  auto_enabled: true
+
+  # 每日可执行时间段（24小时制 HH:MM，支持跨午夜如 22:00 ~ 02:00；全天可填 00:00 ~ 23:59）
+  active_start_time: "08:00"
+  active_end_time: "23:59"
+
+  # 运行期间是否阻止电脑因无操作自动进入空闲休眠（Mac/Windows 均支持）
+  prevent_sleep: true
+
+  # 模式 A (stream) 下，每个作品单次巡检最多向后翻多少页（每页 20 条，15 页即扫描最新 300 条评论）
+  max_pages_per_work: 15
+
+  # 模式 B (keyword) 下，单个关键词最多循环删除多少轮（防异常死循环）
+  max_rounds_per_keyword: 20
+
+  # 定时巡检间隔（分钟），仅在 --daemon 定时巡检模式下生效
+  interval_minutes: 60
+
+  # 是否跳过作者本人发布的评论或「置顶」评论
+  protect_author_and_pinned: true
+
+  # 操作拟人化随机等待区间（秒），避免点击过快触发平台频繁操作提示
+  action_delay_min: 1.6
+  action_delay_max: 3.6
+
+  # 多作品拟人防风控参数
+  max_works_per_cycle: 3       # 单轮最多连续清理几个作品（超出时每轮自动轮换；0=全部）
+  work_rest_min_sec: 15.0      # 切换下一个作品前的拟人随机休息最短秒数
+  work_rest_max_sec: 35.0      # 切换下一个作品前的拟人随机休息最长秒数
+  max_deletes_per_cycle: 120   # 单轮全局最多删除上限（防短时高频操作，0=不限）
+
+  # 增量极速扫描水位线（最新评论在最上方，连续遇到 8 条已审老评论即自动停下收工）
+  incremental_stop_enabled: true
+  incremental_stop_threshold: 8
+
+# 3. 浏览器配置
+browser:
+  # 是否使用无头隐身模式（强烈建议保持 false 使用真实 Chrome/Edge 窗口，防抖音写接口风控拦截）
+  headless: false
+  # 优先调用本机已安装的 Chrome（"chrome"）或 Edge（"msedge"），留空 "" 则使用 Playwright 内置 Chromium
+  channel: ""
+  # 页面加载超时时间（毫秒）
+  timeout_ms: 30000
+
+# 4. 双层过滤词库配置
+rules:
+  # 【第一层：0 Token 直删】纯表情符号集合
+  # 若整条评论去掉空格、标点后，完全由以下表情/符号重复拼成（无任何实质汉字/字母），直接判定水贴秒删
+  pure_emoji_tokens:
+    - "[玫瑰]"
+    - "[赞]"
+    - "[强]"
+    - "[666]"
+    - "[比心]"
+    - "🌹"
+    - "👍"
+    - "💰"
+
+  # 【第一层：0 Token 直删】强特征水词（命中任意一个直接判定为水贴删除，无需问大模型）
+  direct_delete_keywords:
+    - "豆包"
+    - "无所不能"
+    - "金币"
+
+  # 【第二层：AI 语义复核词】（主要在 keyword 搜索模式、或未开启全量送审时使用）
+  # 包含单字/夸赞词，容易与真实客户好评混淆，命中后交由大模型甄别
+  ai_review_keywords:
+    - "[玫瑰]"
+    - "[赞]"
+    - "强大"
+    - "万能"
+    - "帮手"
+    - "助手"
+    - "厉害"
+    - "好用"
+    - "强"
+    - "💰"
+    - "转"
+    - "金"
+    - "币"
+    - "圈"
+
+  # 在 stream（评论流全扫）模式下，是否将未命中直删规则的所有新评论都送大模型甄别？
+  #   true  - 推荐！哪怕水军没用上述关键词（新型灌水话术），大模型也能识别出来
+  #   false - 仅当评论命中 ai_review_keywords 时才送大模型，其余直接放行（最省 Token）
+  review_all_new_in_stream_mode: true
+
+# 5. 中转站大模型 API 配置（兼容所有 OpenAI /v1/chat/completions 格式接口）
+llm:
+  enabled: true
+  base_url: "https://your-relay-api.example.com/v1"
+  api_key: "sk-replace-with-your-api-key"
+  model: "gemini-2.5-flash"
+  temperature: 0.1
+  timeout_seconds: 40
+  # 单次打包送审条数上限（配合抖音单页 20 条，一页刚好 1 次 API 请求）
+  batch_size: 20
+  # 业务背景补充（告诉大模型你们卖什么产品/服务，有助于更准地区分真客户咨询与水军）
+  business_context: "我们是企业正规业务推广短视频，希望保留对产品/服务感兴趣、询问价格/合作/用法或真实有内容讨论的评论；清理投流引来的薅金币党、AI助手刷屏夸赞、无意义表情/单字凑数等水军评论。"
+
+# 6. 飞书机器人消息通知配置
+feishu:
+  enabled: true
+  # 飞书群自定义机器人 Webhook 地址（形如 https://open.feishu.cn/open-apis/bot/v2/hook/xxxxxx）
+  webhook_url: ""
+  # 可选：如果飞书机器人开启了「签名校验」，在此填入密钥（未开启则留空 ""）
+  secret: ""
+  # 是否在每轮清理有进展（删了水贴或发现了高意向客户评论）时推送简报；若本轮无新增评论则静默不打扰
+  notify_on_summary: true
+  # 登录态过期或遇到安全验证需要人工处理时，是否立即发送告警（强烈建议 true）
+  notify_on_alert: true

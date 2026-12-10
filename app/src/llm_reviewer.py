@@ -1,0 +1,141 @@
+"""中转站大模型批量语义审核客户端（兼容所有 OpenAI 格式中转站 API）.
+
+特性：
+1. 自动适配各类中转站 URL 写法（带或不带 /v1 均可），兼容推理模型 <think> 标签及 Markdown 代码块包裹的 JSON。
+2. 整页评论（最多 20 条）合并为 1 次请求批量判定，省 Token 且速度快。
+3. 故障安全保护（Fail-Safe）：若接口超时或异常，本批返回 SKIP（绝不误删，也不写入白名单，留待下轮重试）。
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import re
+from dataclasses import dataclass
+from typing import Dict, List
+
+import httpx
+
+from .config_loader import LLMConfig
+from .state_store import CommentItem
+
+logger = logging.getLogger("douyin_cleaner")
+
+
+@dataclass
+class LLMVerdict:
+    is_spam: bool
+    is_high_intent: bool
+    reason: str
+
+
+def _build_endpoint(base_url: str) -> str:
+    url = base_url.strip().rstrip("/")
+    if url.endswith("/chat/completions"):
+        return url
+    if url.endswith("/v1") or url.endswith("/openai"):
+        return f"{url}/chat/completions"
+    return f"{url}/v1/chat/completions"
+
+
+def _extract_json_payload(text: str) -> dict | list:
+    """从模型输出中鲁棒提取 JSON（自动剥离 <think>...</think> 和 ```json 代码块）."""
+    cleaned = re.sub(r"<think>[\s\S]*?</think>", "", text, flags=re.IGNORECASE).strip()
+    fence_match = re.search(r"```(?:json)?\s*([\s\S]*?)```", cleaned, flags=re.IGNORECASE)
+    if fence_match:
+        cleaned = fence_match.group(1).strip()
+
+    try:
+        return json.loads(cleaned)
+    except json.JSONDecodeError:
+        # 兜底提取最外层 {...} 或 [...]
+        brace_match = re.search(r"(\{[\s\S]*\}|\[[\s\S]*\])", cleaned)
+        if brace_match:
+            return json.loads(brace_match.group(1))
+        raise
+
+
+class LLMReviewer:
+    """基于 OpenAI 兼容接口的评论批量语义甄别器."""
+
+    def __init__(self, cfg: LLMConfig) -> None:
+        self.cfg = cfg
+
+    @property
+    def is_ready(self) -> bool:
+        return (
+            self.cfg.enabled
+            and bool(self.cfg.base_url)
+            and bool(self.cfg.api_key)
+            and not self.cfg.api_key.startswith("sk-replace")
+        )
+
+    def review_batch(self, comments: List[CommentItem]) -> Dict[int, LLMVerdict]:
+        """批量审核评论，返回 {index_on_page: LLMVerdict}. 失败时返回空字典触发安全跳过."""
+        if not comments or not self.is_ready:
+            return {}
+
+        system_prompt = (
+            "你是资深抖音企业号评论区运营审核专家。你的任务是区分【投流水军/薅羊毛灌水贴】与【真实用户正常互动/潜在客户询盘】。\n"
+            f"业务背景：{self.cfg.business_context}\n\n"
+            "【必须判定为水贴 (is_spam: true) 的典型特征】：\n"
+            "1. AI助手/豆包吹捧水贴（如无脑吹捧豆包、AI万能小帮手、厉害好用等与视频具体业务无关的模板话术）；\n"
+            "2. 薅金币/互关/引流党（如提金币、转圈、攒币、福袋、极速版刷任务凑字数）；\n"
+            "3. 毫无信息量的纯敷衍刷屏（如仅单字'强'、'牛'、'6'、'赞'，或几个表情加单字凑数，与视频内容毫无具体关联）；\n"
+            "4. 乱码、广告引流、无关鸡汤复制粘贴。\n\n"
+            "【必须保留 (is_spam: false) 的情况（宁可放过不可误删真实客户）】：\n"
+            "1. 询问价格、合作方式、地址、怎么买、怎么用、求链接、求私信等（此类请同时标记 is_high_intent: true）；\n"
+            "2. 结合了视频具体内容的有意义讨论、具体痛点提问、真实体验反馈或哪怕带一点质疑但属于真实用户的具体讨论。\n\n"
+            "请严格只输出 JSON 对象，格式如下，不要输出任何额外解释：\n"
+            '{"results": [{"id": 0, "is_spam": true, "is_high_intent": false, "reason": "简短原因(15字内)"}]}'
+        )
+
+        items_payload = [
+            {
+                "id": c.index_on_page,
+                "work": c.work_title[:30],
+                "user": c.user_name,
+                "comment": c.content,
+            }
+            for c in comments
+        ]
+        user_prompt = "请审核以下抖音评论列表：\n" + json.dumps(items_payload, ensure_ascii=False)
+
+        endpoint = _build_endpoint(self.cfg.base_url)
+        headers = {
+            "Authorization": f"Bearer {self.cfg.api_key}",
+            "Content-Type": "application/json",
+        }
+        body = {
+            "model": self.cfg.model,
+            "temperature": self.cfg.temperature,
+            "messages": [
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": user_prompt},
+            ],
+        }
+
+        try:
+            with httpx.Client(timeout=float(self.cfg.timeout_seconds)) as client:
+                resp = client.post(endpoint, headers=headers, json=body)
+                resp.raise_for_status()
+                resp_json = resp.json()
+
+            raw_content = resp_json["choices"][0]["message"]["content"]
+            parsed = _extract_json_payload(raw_content)
+            rows = parsed.get("results", []) if isinstance(parsed, dict) else parsed
+
+            verdicts: Dict[int, LLMVerdict] = {}
+            for row in rows:
+                if not isinstance(row, dict) or "id" not in row:
+                    continue
+                cid = int(row["id"])
+                verdicts[cid] = LLMVerdict(
+                    is_spam=bool(row.get("is_spam", False)),
+                    is_high_intent=bool(row.get("is_high_intent", False)),
+                    reason=str(row.get("reason", "AI语义判定")).strip() or "AI语义判定",
+                )
+            return verdicts
+        except Exception as exc:
+            logger.warning("中转站大模型审核请求异常（本批模糊评论将安全跳过不删）: %s", exc)
+            return {}

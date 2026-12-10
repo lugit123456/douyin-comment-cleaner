@@ -1,0 +1,311 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>抖音投流评论区 AI 自动清洗助手</title>
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <!-- 顶部栏 -->
+    <header class="topbar">
+      <div class="brand">
+        <div class="brand-logo">抖</div>
+        <div>
+          <h1>抖音投流评论区 AI 自动清洗助手</h1>
+          <p class="subtitle">只要电脑不关机，系统将在设定时段内自动巡检并清理投流水贴</p>
+        </div>
+      </div>
+      <div class="top-actions">
+        <span id="stateBadge" class="badge badge-idle">检测状态中...</span>
+        <button id="btnLogin" class="btn btn-outline">📱 扫码登录抖音</button>
+        <button id="btnFinishLogin" class="btn btn-success hidden">✅ 我已登录完成（点此保存）</button>
+        <button id="btnRunHeaded" class="btn btn-outline" title="弹出浏览器窗口亲眼观看一次清理过程">👁️ 可见窗口跑一次</button>
+        <button id="btnRunNow" class="btn btn-primary">⚡ 立即清洗一次</button>
+      </div>
+    </header>
+
+    <!-- 告警提示条（登录过期或安全验证时自动显现） -->
+    <div id="alertBanner" class="alert-banner hidden"></div>
+    <!-- 顶部轻提示 -->
+    <div id="toast" class="toast hidden"></div>
+
+    <!-- 两大核心一键总开关卡片 -->
+    <section class="master-switches">
+      <div id="deleteSwitchCard" class="switch-card switch-off">
+        <div class="switch-info">
+          <div class="switch-title-row">
+            <span class="switch-icon">🗑️</span>
+            <h2>删除评论功能开关</h2>
+            <span id="deleteModeTag" class="pill pill-warn">当前：已关闭（仅识别测试）</span>
+          </div>
+          <p id="deleteModeDesc">关闭时仅扫描并识别水贴生成记录，不会真删任何评论；确认识别准确后一键开启即可自动删除。</p>
+        </div>
+        <label class="toggle-lg">
+          <input type="checkbox" id="toggleDelete" />
+          <span class="slider"></span>
+        </label>
+      </div>
+
+      <div id="autoSwitchCard" class="switch-card switch-on">
+        <div class="switch-info">
+          <div class="switch-title-row">
+            <span class="switch-icon">⏱️</span>
+            <h2>定时自动巡检开关</h2>
+            <span id="autoModeTag" class="pill pill-ok">运行中</span>
+          </div>
+          <p id="autoModeDesc">开启后，在下方设定的「可执行时间段」内将按清洗频率自动在后台静默清理，不挡屏幕不抢鼠标。</p>
+        </div>
+        <label class="toggle-lg">
+          <input type="checkbox" id="toggleAuto" checked />
+          <span class="slider"></span>
+        </label>
+      </div>
+    </section>
+
+    <!-- 核心指标看板 -->
+    <section class="metrics-grid">
+      <div class="metric-card highlight-metric">
+        <span class="metric-label">此次删除评论条数</span>
+        <div class="metric-value" id="metricLastDeleted">0</div>
+        <span class="metric-sub" id="metricLastSub">上次扫描 0 条 ｜ 识别水贴 0 条</span>
+      </div>
+      <div class="metric-card">
+        <span class="metric-label">今日累计已删除</span>
+        <div class="metric-value" id="metricTodayDeleted">0</div>
+        <span class="metric-sub" id="metricTotalSub">历史累计清理 0 条</span>
+      </div>
+      <div class="metric-card">
+        <span class="metric-label">下次自动执行</span>
+        <div class="metric-value metric-clock" id="metricNextRun">--:--</div>
+        <span class="metric-sub" id="metricWindowSub">上次执行：尚未执行</span>
+      </div>
+      <div class="metric-card">
+        <span class="metric-label">为您保留的高意向询盘</span>
+        <div class="metric-value text-blue" id="metricLeadsCount">0</div>
+        <span class="metric-sub">AI 自动防误删保护真客户</span>
+      </div>
+    </section>
+
+    <!-- 日常运营配置区（作品 + 频率 + 可执行时间） -->
+    <section class="panel">
+      <div class="panel-header">
+        <div>
+          <h3>🎯 日常清洗任务设置</h3>
+          <span class="panel-tip">修改后点击右侧「保存设置」即刻生效，无需重启任何程序</span>
+        </div>
+        <button id="btnSaveMain" class="btn btn-primary">💾 保存设置</button>
+      </div>
+
+      <div class="form-grid-2">
+        <!-- 左侧：动态管理多个投流作品 -->
+        <div class="sub-box">
+          <div class="sub-box-header">
+            <div>
+              <h4>1. 指定要清理的投流作品（可自由添加多个）</h4>
+              <p class="help-text mb-0">填入视频标题中的几个特征字即可；作品较多时系统会自动分批拟人轮换清理：</p>
+            </div>
+            <div class="works-header-actions">
+              <span id="activeWorksCountBadge" class="pill pill-ok">已启用 0 个</span>
+              <button type="button" id="btnAddWork" class="btn btn-outline btn-sm">➕ 添加作品</button>
+            </div>
+          </div>
+          <div id="worksListContainer" class="works-list"></div>
+        </div>
+
+        <!-- 右侧：清洗频率、可执行时间段与拟人防风控 -->
+        <div class="sub-box">
+          <h4>2. 清洗频率、可执行时段与拟人防风控</h4>
+          <div class="field-row">
+            <label>自动清洗频率：</label>
+            <div class="freq-group">
+              <span>每隔</span>
+              <input type="number" id="intervalMinutes" class="input input-sm" min="5" max="720" value="30" />
+              <span>分钟执行一次</span>
+              <button type="button" class="chip" data-mins="15">15分</button>
+              <button type="button" class="chip" data-mins="30">30分</button>
+              <button type="button" class="chip" data-mins="60">60分</button>
+            </div>
+          </div>
+
+          <div class="field-row">
+            <label>每日可执行时间：</label>
+            <div class="time-group">
+              <input type="time" id="activeStart" class="input input-time" value="08:00" />
+              <span>至</span>
+              <input type="time" id="activeEnd" class="input input-time" value="23:59" />
+              <button type="button" class="chip" id="btnAllDay">全天24小时</button>
+            </div>
+          </div>
+
+          <div class="field-row">
+            <label>多作品防风控：</label>
+            <div class="freq-group">
+              <span>单轮最多连清</span>
+              <input type="number" id="maxWorksPerCycle" class="input input-xs" min="0" max="50" value="3" />
+              <span>个作品（超出自动下轮轮换，0=全清）</span>
+            </div>
+          </div>
+
+          <div class="field-row">
+            <label>拟人休息保护：</label>
+            <div class="freq-group">
+              <span>切作品随机歇</span>
+              <input type="number" id="workRestMin" class="input input-xs" min="3" max="300" value="15" />
+              <span>~</span>
+              <input type="number" id="workRestMax" class="input input-xs" min="5" max="600" value="35" />
+              <span>秒 ｜ 单轮限删</span>
+              <input type="number" id="maxDeletesPerCycle" class="input input-xs" min="0" max="1000" value="120" />
+              <span>条</span>
+            </div>
+          </div>
+
+          <div class="field-row">
+            <label>扫描方式：</label>
+            <select id="scanMode" class="input">
+              <option value="stream">智能全扫该作品最新评论流 + AI 识别（推荐，最快最全）</option>
+              <option value="keyword">按下方关键词列表逐个在搜索框搜索清理</option>
+            </select>
+          </div>
+
+          <label class="check-inline mt-8">
+            <input type="checkbox" id="preventSleep" checked />
+            <span>运行期间阻止电脑因空闲无操作自动进入休眠（合盖或主动关机除外）</span>
+          </label>
+          <label class="check-inline mt-8">
+            <input type="checkbox" id="realWindowMode" checked />
+            <span>使用真实 Chrome 窗口执行（强烈推荐，可避免无头隐身模式被抖音识别退登）</span>
+          </label>
+          <label class="check-inline mt-8">
+            <input type="checkbox" id="protectAuthor" checked />
+            <span>保护「作者本人」及「置顶」评论不删除（注：若您用作者本号发水贴测试删除效果，请取消勾选！）</span>
+          </label>
+          <label class="check-inline mt-8">
+            <input type="checkbox" id="incrementalStop" checked />
+            <span>启用增量极速扫描（最新评论在最上方，刷到上次已审过的老评论位置自动停下，无需每次刷到底）</span>
+          </label>
+        </div>
+      </div>
+
+      <!-- 折叠式高级配置（关键词 / 中转站大模型 / 飞书通知） -->
+      <details class="advanced-details">
+        <summary>⚙️ 展开高级配置（水贴关键词库 / 大模型中转站 API / 飞书群通知）</summary>
+        <div class="advanced-body">
+          <div class="form-grid-3">
+            <div class="sub-box">
+              <h4>水贴关键词词库（用顿号或逗号分隔）</h4>
+              <label class="field-label">强特征水词（命中直接秒删，不耗大模型）</label>
+              <textarea id="directKeywords" class="textarea" rows="2"></textarea>
+              <label class="field-label">纯表情刷屏符号（仅含以下表情无文字时直删）</label>
+              <textarea id="emojiTokens" class="textarea" rows="2"></textarea>
+              <label class="field-label">模糊/单字复核词（交由 AI 区分真客户与水贴）</label>
+              <textarea id="aiKeywords" class="textarea" rows="3"></textarea>
+            </div>
+
+            <div class="sub-box">
+              <h4>中转站大模型配置（防误删核心）</h4>
+              <label class="field-label">中转站 API 地址 (Base URL)</label>
+              <input type="text" id="llmBaseUrl" class="input" placeholder="https://xxx.com/v1" />
+              <label class="field-label">API Key</label>
+              <input type="password" id="llmApiKey" class="input" placeholder="sk-..." />
+              <label class="field-label">模型名称 (Model)</label>
+              <input type="text" id="llmModel" class="input" placeholder="gemini-2.5-flash / gpt-4o-mini / deepseek-chat" />
+              <label class="field-label">业务说明（告诉 AI 保留什么样的客户评论）</label>
+              <textarea id="llmContext" class="textarea" rows="2"></textarea>
+              <button type="button" id="btnTestLlm" class="btn btn-outline btn-sm mt-8">🧪 测试大模型连通性</button>
+            </div>
+
+            <div class="sub-box">
+              <h4>飞书群机器人通知配置</h4>
+              <label class="check-inline mb-8">
+                <input type="checkbox" id="feishuEnabled" checked /> 启用飞书群消息推送
+              </label>
+              <label class="field-label">飞书自定义机器人 Webhook 地址</label>
+              <input type="text" id="feishuWebhook" class="input" placeholder="https://open.feishu.cn/open-apis/bot/v2/hook/..." />
+              <label class="field-label">签名校验密钥 Secret（未开启签名则留空）</label>
+              <input type="password" id="feishuSecret" class="input" placeholder="选填" />
+              <button type="button" id="btnTestFeishu" class="btn btn-outline btn-sm mt-8">📨 发送飞书测试卡片</button>
+              <div class="save-adv-row">
+                <button type="button" id="btnSaveAdv" class="btn btn-primary btn-sm">💾 保存全部配置</button>
+              </div>
+            </div>
+          </div>
+        </div>
+      </details>
+    </section>
+
+    <!-- 底部明细与实时日志切换区 -->
+    <section class="panel">
+      <div class="tabs-bar">
+        <button class="tab-btn active" data-tab="tabDeleted">🗑️ 最近识别 / 删除的水贴记录</button>
+        <button class="tab-btn" data-tab="tabLeads">⭐ AI 保护保留的客户互动</button>
+        <button class="tab-btn" data-tab="tabLogs">📟 实时运行状态日志</button>
+      </div>
+
+      <div id="tabDeleted" class="tab-pane active">
+        <div class="table-toolbar">
+          <div class="toolbar-left">
+            <label for="filterWorkSelect" class="toolbar-label">按作品筛选：</label>
+            <select id="filterWorkSelect" class="input select-work-filter">
+              <option value="">全部投流作品</option>
+            </select>
+            <select id="pageSizeSelect" class="input select-page-size">
+              <option value="10">每页 10 条</option>
+              <option value="15" selected>每页 15 条</option>
+              <option value="30">每页 30 条</option>
+              <option value="50">每页 50 条</option>
+            </select>
+            <button type="button" id="btnRefreshDeleted" class="btn btn-outline btn-sm">🔄 刷新列表</button>
+          </div>
+          <div class="toolbar-right" id="deletedTotalTip">共 0 条记录（最新删除排在最上方）</div>
+        </div>
+
+        <table class="data-table">
+          <thead>
+            <tr>
+              <th width="115">状态</th>
+              <th width="155">记录时间 ↓</th>
+              <th width="165">所属作品</th>
+              <th width="130">评论用户</th>
+              <th>水贴内容</th>
+              <th width="180">判定依据</th>
+            </tr>
+          </thead>
+          <tbody id="deletedTableBody">
+            <tr><td colspan="6" class="empty-cell">暂无清理记录</td></tr>
+          </tbody>
+        </table>
+
+        <div class="pagination-bar">
+          <button type="button" id="btnFirstPage" class="btn btn-outline btn-sm">首页</button>
+          <button type="button" id="btnPrevPage" class="btn btn-outline btn-sm">◀ 上一页</button>
+          <span id="pageIndicator" class="page-indicator">第 1 / 1 页</span>
+          <button type="button" id="btnNextPage" class="btn btn-outline btn-sm">下一页 ▶</button>
+        </div>
+      </div>
+
+      <div id="tabLeads" class="tab-pane">
+        <table class="data-table">
+          <thead>
+            <tr>
+              <th width="180">所属作品</th>
+              <th width="140">潜在客户昵称</th>
+              <th>评论内容（建议前往抖音后台及时回复）</th>
+              <th width="180">AI 保留原因</th>
+            </tr>
+          </thead>
+          <tbody id="leadsTableBody">
+            <tr><td colspan="4" class="empty-cell">本轮暂无高意向询盘记录</td></tr>
+          </tbody>
+        </table>
+      </div>
+
+      <div id="tabLogs" class="tab-pane">
+        <pre id="logConsole" class="log-console">正在连接本地后台服务...</pre>
+      </div>
+    </section>
+  </div>
+  <script src="/app.js"></script>
+</body>
+</html>
