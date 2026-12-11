@@ -195,12 +195,16 @@
           <div class="form-grid-3">
             <div class="sub-box">
               <h4>水贴关键词词库（用顿号或逗号分隔）</h4>
-              <label class="field-label">强特征水词（命中直接秒删，不耗大模型）</label>
+              <label class="field-label">强特征水词（命中直接秒删，大模型挂了也照常删）</label>
               <textarea id="directKeywords" class="textarea" rows="2"></textarea>
-              <label class="field-label">纯表情刷屏符号（仅含以下表情无文字时直删）</label>
+              <label class="field-label">纯表情/动图补充符号（已自动支持所有 [表情] 与纯动图）</label>
               <textarea id="emojiTokens" class="textarea" rows="2"></textarea>
-              <label class="field-label">模糊/单字复核词（交由 AI 区分真客户与水贴）</label>
+              <label class="field-label">模糊词 / 多产品复核词（如 豆包、WorkBuddy 等，命中后交大模型兜底）</label>
               <textarea id="aiKeywords" class="textarea" rows="3"></textarea>
+              <label class="check-inline mt-8">
+                <input type="checkbox" id="reviewAllWithLlm" />
+                <span>全量评论都送大模型审核（关闭时仅上方模糊/产品词触发大模型兜底，推荐关闭）</span>
+              </label>
             </div>
 
             <div class="sub-box">

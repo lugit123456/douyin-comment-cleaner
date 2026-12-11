@@ -32,9 +32,9 @@ class TestCleanerCore(unittest.TestCase):
             # 1小时后时间文本变成了 "1小时前"，指纹必须依然稳定命中缓存！
             kept_customer_later = CommentItem(0, "投流作品A", "张总", "你们这个系统好用，怎么收费？", "1小时前")
             pure_emoji = CommentItem(1, "投流作品A", "水军1", "[玫瑰][玫瑰] [赞] 💰！")
-            direct_kw = CommentItem(2, "投流作品A", "水军2", "豆包真是太聪明啦")
+            direct_kw = CommentItem(2, "投流作品A", "水军2", "小豆真是无所不能啊")
             pinned_author = CommentItem(3, "投流作品A", "官方号", "欢迎咨询置顶福利", is_author=True, is_pinned=True)
-            ambiguous = CommentItem(4, "投流作品A", "路人甲", "挺厉害的")
+            ambiguous = CommentItem(4, "投流作品A", "路人甲", "豆包里能选别家模型，这个挺大方")
 
             decisions = engine.evaluate_page_comments(
                 [kept_customer_later, pure_emoji, direct_kw, pinned_author, ambiguous],
@@ -290,21 +290,51 @@ class TestWebConsoleAndSchedule(unittest.TestCase):
             )
             gif_only = CommentItem(1, "作品A", "动图号", "[动图]")
             mention_gif = CommentItem(2, "作品A", "动图号2", "@爱吃香菜: [动图][赞]")
-            blessing_template = CommentItem(3, "作品A", "水军号3", "八方来财，万事如意，身体健康！")
-            normal_comment = CommentItem(4, "作品A", "真实客户", "这套客户管理系统亲测有效，请问有部署文档吗？")
+            any_bracket_emoji = CommentItem(3, "作品A", "表情号", "[捂脸][爱心][平安果]")
+            single_char = CommentItem(4, "作品A", "单字号", "高")
+            single_char_q = CommentItem(5, "作品A", "提问号", "啥？")
+            greeting_only = CommentItem(6, "作品A", "问候号", "上午好[666][666]")
+            greeting_with_q = CommentItem(7, "作品A", "客户号", "上午好，请问这套系统怎么收费？")
+            human_praise = CommentItem(8, "作品A", "真实用户1", "支持一下主播，很有脑子，不错很欣赏你，给你点赞👍👍👍")
+            human_detail = CommentItem(9, "作品A", "真实用户2", "博主讲的挺详细[赞]点赞")
+            human_wool = CommentItem(10, "作品A", "真实用户3", "羊毛已薅")
+            doubao_discuss = CommentItem(11, "作品A", "真实用户4", "豆包里能选别家模型，这个挺大方")
+            active_acct = CommentItem(12, "作品A", "养号水军", "活跃账号[OK][OK]")
 
             decisions = engine.evaluate_page_comments(
-                [jisu_long_spam, gif_only, mention_gif, blessing_template, normal_comment],
+                [
+                    jisu_long_spam,
+                    gif_only,
+                    mention_gif,
+                    any_bracket_emoji,
+                    single_char,
+                    single_char_q,
+                    greeting_only,
+                    greeting_with_q,
+                    human_praise,
+                    human_detail,
+                    human_wool,
+                    doubao_discuss,
+                    active_acct,
+                ],
                 summary,
             )
 
-            self.assertEqual(decisions[0].action, "DELETE")
-            self.assertEqual(decisions[0].source, "RULE_KEYWORD")
-            self.assertEqual(decisions[1].action, "DELETE")
-            self.assertEqual(decisions[1].source, "RULE_MEDIA")
-            self.assertEqual(decisions[2].action, "DELETE")
-            self.assertEqual(decisions[2].source, "RULE_MEDIA")
-            self.assertEqual(decisions[3].action, "DELETE")
-            self.assertEqual(decisions[3].source, "RULE_KEYWORD")
-            # 正常客户只带单个“亲测有效”且含真实咨询，绝不能被第一层规则误删
-            self.assertNotEqual(decisions[4].action, "DELETE")
+            self.assertEqual((decisions[0].action, decisions[0].source), ("DELETE", "RULE_KEYWORD"))
+            self.assertEqual((decisions[1].action, decisions[1].source), ("DELETE", "RULE_MEDIA"))
+            self.assertEqual((decisions[2].action, decisions[2].source), ("DELETE", "RULE_MEDIA"))
+            self.assertEqual((decisions[3].action, decisions[3].source), ("DELETE", "RULE_EMOJI"))
+            self.assertEqual((decisions[4].action, decisions[4].source), ("DELETE", "RULE_SHORT"))
+            # 单字问句不能被规则直删
+            self.assertEqual(decisions[5].action, "KEEP")
+            # 纯上午好/下午好直删，但带业务提问的必须放行保留
+            self.assertEqual((decisions[6].action, decisions[6].source), ("DELETE", "RULE_GREETING"))
+            self.assertEqual(decisions[7].action, "KEEP")
+            # 正常人类夸赞/调侃未命中风险词，在兜底模式下直接 KEEP 不耗大模型 Token
+            self.assertEqual(decisions[8].action, "KEEP")
+            self.assertEqual(decisions[9].action, "KEEP")
+            self.assertEqual(decisions[10].action, "KEEP")
+            # 豆包已移至第二层模糊词：大模型关闭时安全 SKIP，绝不误删
+            self.assertEqual(decisions[11].action, "SKIP")
+            # 活跃账号 0-Token 直删
+            self.assertEqual((decisions[12].action, decisions[12].source), ("DELETE", "RULE_KEYWORD"))

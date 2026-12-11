@@ -60,7 +60,7 @@ class RulesConfig:
     pure_emoji_tokens: List[str] = field(default_factory=list)
     direct_delete_keywords: List[str] = field(default_factory=list)
     ai_review_keywords: List[str] = field(default_factory=list)
-    review_all_new_in_stream_mode: bool = True
+    review_all_new_in_stream_mode: bool = False
 
 
 @dataclass
@@ -171,7 +171,7 @@ def load_config(config_path: Path | None = None) -> AppConfig:
         pure_emoji_tokens=[str(x) for x in (rules_raw.get("pure_emoji_tokens") or [])],
         direct_delete_keywords=[str(x) for x in (rules_raw.get("direct_delete_keywords") or [])],
         ai_review_keywords=[str(x) for x in (rules_raw.get("ai_review_keywords") or [])],
-        review_all_new_in_stream_mode=bool(rules_raw.get("review_all_new_in_stream_mode", True)),
+        review_all_new_in_stream_mode=bool(rules_raw.get("review_all_new_in_stream_mode", False)),
     )
 
     llm_raw = raw.get("llm") or {}

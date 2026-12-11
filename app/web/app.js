@@ -126,6 +126,7 @@
     $("directKeywords").value = (r.direct_delete_keywords || []).join("、");
     $("emojiTokens").value = (r.pure_emoji_tokens || []).join("、");
     $("aiKeywords").value = (r.ai_review_keywords || []).join("、");
+    $("reviewAllWithLlm").checked = Boolean(r.review_all_new_in_stream_mode);
 
     const l = cfg.llm || {};
     $("llmBaseUrl").value = l.base_url || "";
@@ -162,6 +163,7 @@
         direct_delete_keywords: splitTokens($("directKeywords").value),
         pure_emoji_tokens: splitTokens($("emojiTokens").value),
         ai_review_keywords: splitTokens($("aiKeywords").value),
+        review_all_new_in_stream_mode: $("reviewAllWithLlm").checked,
       },
       llm: {
         enabled: true,

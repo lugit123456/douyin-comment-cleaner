@@ -12,9 +12,11 @@ from .state_store import CommentItem, ReviewDecision, RunSummary, StateStore
 
 logger = logging.getLogger("douyin_cleaner")
 
-_PUNCT_SPACE_RE = re.compile(r"[\s,.;:!?，。；：！？、~～·…\-—_]+")
+_PUNCT_SPACE_RE = re.compile(r"[\s,.;:!?，。；：！？、~～·…\-—_（）()【】]+")
 # 剥离回复或艾特前缀（如 "@爱吃香菜: " / "@张三 "）
 _MENTION_PREFIX_RE = re.compile(r"^(?:@[^\s:：]+[\s:：]+)+")
+# 任意抖音官方方括号表情（如 [捂脸]、[爱心]、[平安果]、[一起加油]、[动图] 等）
+_BRACKET_EMOJI_RE = re.compile(r"\[[^\[\]\s]{1,8}\]")
 # 纯动图/表情包占位符
 _MEDIA_ONLY_TOKENS = (
     "[动图]",
@@ -34,12 +36,44 @@ _UNICODE_EMOJI_RE = re.compile(
     "\U0000200D"
     "]+"
 )
-# 内置极速版养号/开宝箱/刷金币/看广告强特征水军短语（单命中即 0-Token 秒删）
+# 纯无关问候 / 占位短句（整句匹配：仅当去掉 @、表情与标点后整条就是这些词时才删，避免误删带业务提问的评论）
+_EXACT_GREETING_OR_NOISE = frozenset(
+    {
+        "早上好",
+        "早上好呀",
+        "上午好",
+        "上午好呀",
+        "中午好",
+        "中午好呀",
+        "下午好",
+        "下午好呀",
+        "晚上好",
+        "晚上好呀",
+        "早安",
+        "晚安",
+        "你好",
+        "大家好",
+        "第一排",
+        "前排",
+        "沙发",
+        "占楼",
+        "路过",
+        "路过点赞",
+        "打卡",
+        "签到",
+    }
+)
+# 单字疑问词（避免把 "?" 或单字疑问误删）
+_SINGLE_CHAR_QUESTION_WORDS = frozenset({"啥", "吗", "呢", "么", "谁", "哪", "怎"})
+# 内置跨视频通用强特征水军短语（不绑定具体产品名，单命中即 0-Token 秒删）
 _BUILTIN_STRONG_SPAM_PHRASES = (
     "提高真人属性",
     "开屏视频广告",
     "多多看广告",
+    "推荐广告",
+    "惊喜分成",
     "爬高楼",
+    "爬楼",
     "大宝箱",
     "开宝箱",
     "领宝箱",
@@ -49,8 +83,20 @@ _BUILTIN_STRONG_SPAM_PHRASES = (
     "薅金币",
     "看广告领",
     "刷任务",
+    "活跃账号",
+    "活跃度",
+    "增加活跃",
+    "提升活跃",
+    "签到打卡",
+    "打卡签到",
+    "转快快",
+    "四件套",
     "互关互赞",
     "互粉必回",
+    "恭喜发财",
+    "招财进宝",
+    "和气生财",
+    "八方来财",
 )
 # 极速版刷互动/吉祥话凑字数模板信号词（同一条评论命中 >= 2 个即判定水军模板）
 _SPAM_TEMPLATE_SIGNALS = (
@@ -62,18 +108,35 @@ _SPAM_TEMPLATE_SIGNALS = (
     "坚持就是胜利",
     "终于找到诀窍",
     "亲测有效",
-    "八方来财",
     "九九同心",
     "十全十美",
     "万事如意",
     "身体健康",
     "真人属性",
     "极速版",
+    "感谢平台推送",
+    "大财小财",
+    "滚滚财",
 )
 
 
 def _strip_mention_prefix(text: str) -> str:
     return _MENTION_PREFIX_RE.sub("", text.strip()).strip()
+
+
+def _strip_emojis_and_punct(text: str, extra_tokens: List[str] | None = None) -> str:
+    """剥离 @前缀、配置表情、任意 [表情]、Unicode Emoji 及标点空白，返回纯实质文字."""
+    remained = _strip_mention_prefix(text)
+    if extra_tokens:
+        for token in sorted(extra_tokens, key=len, reverse=True):
+            if token:
+                remained = remained.replace(token, "")
+    for token in _MEDIA_ONLY_TOKENS:
+        remained = remained.replace(token, "")
+    remained = _BRACKET_EMOJI_RE.sub("", remained)
+    remained = _UNICODE_EMOJI_RE.sub("", remained)
+    remained = _PUNCT_SPACE_RE.sub("", remained)
+    return remained
 
 
 class FilterEngine:
@@ -89,38 +152,33 @@ class FilterEngine:
         raw = _strip_mention_prefix(text)
         if not raw:
             return False
-        remained = raw
-        hit_media = False
-        for token in _MEDIA_ONLY_TOKENS:
-            if token in remained:
-                hit_media = True
-                remained = remained.replace(token, "")
-        if not hit_media:
+        if not any(token in raw for token in _MEDIA_ONLY_TOKENS):
             return False
-        # 若还混着配置的纯表情符号或 Unicode Emoji，一并剥离后检查是否无任何实质文字
-        for token in sorted(self.cfg.rules.pure_emoji_tokens, key=len, reverse=True):
-            if token:
-                remained = remained.replace(token, "")
-        remained = _UNICODE_EMOJI_RE.sub("", remained)
-        remained = _PUNCT_SPACE_RE.sub("", remained)
-        return remained == ""
+        return _strip_emojis_and_punct(raw, self.cfg.rules.pure_emoji_tokens) == ""
 
     def is_pure_emoji_spam(self, text: str) -> bool:
-        """判断是否整条评论仅由表情/符号重复构成（允许前置 @某人），不含任何实质文字."""
+        """判断是否整条评论仅由表情/符号重复构成（支持任意抖音 [xxx] 表情与 Unicode Emoji），不含实质文字."""
         raw = _strip_mention_prefix(text)
         if not raw:
             return False
-        remained = raw
-        # 按长度降序替换配置的纯表情 token，防止短词切碎长表情码
-        for token in sorted(self.cfg.rules.pure_emoji_tokens, key=len, reverse=True):
-            if token:
-                remained = remained.replace(token, "")
-        # 同时剥离纯动图占位和 Unicode Emoji
-        for token in _MEDIA_ONLY_TOKENS:
-            remained = remained.replace(token, "")
-        remained = _UNICODE_EMOJI_RE.sub("", remained)
-        remained = _PUNCT_SPACE_RE.sub("", remained)
-        return remained == ""
+        return _strip_emojis_and_punct(raw, self.cfg.rules.pure_emoji_tokens) == ""
+
+    def is_single_char_non_question_spam(self, text: str) -> bool:
+        """判断是否去掉表情与标点后仅剩 1 个字符且非问句（如 '高'、'强'、'6'、'赞'）."""
+        raw = _strip_mention_prefix(text)
+        if not raw or "?" in raw or "？" in raw:
+            return False
+        plain = _strip_emojis_and_punct(raw, self.cfg.rules.pure_emoji_tokens)
+        if len(plain) == 1 and plain not in _SINGLE_CHAR_QUESTION_WORDS:
+            return True
+        return False
+
+    def hit_exact_greeting_or_noise(self, text: str) -> str | None:
+        """判断是否整条评论仅为与视频无关的纯问候语或占位短句（如 '上午好'、'下午好'、'第一排'）."""
+        plain = _strip_emojis_and_punct(text, self.cfg.rules.pure_emoji_tokens)
+        if plain and plain in _EXACT_GREETING_OR_NOISE:
+            return plain
+        return None
 
     def hit_direct_delete_keyword(self, text: str) -> str | None:
         """命中强特征水词（用户配置或内置极速版刷任务/大宝箱模板）则返回命中说明，否则返回 None."""
@@ -202,7 +260,30 @@ class FilterEngine:
                 )
                 continue
 
-            # 4. 第一层规则：强特征水词/极速版水军模板秒删（0 Token）
+            # 4. 第一层规则：纯 1 个字且非问句秒删（0 Token）
+            if self.is_single_char_non_question_spam(c.content):
+                summary.rule_delete_count += 1
+                decisions_by_idx[c.index_on_page] = ReviewDecision(
+                    comment=c,
+                    action="DELETE",
+                    source="RULE_SHORT",
+                    reason="纯单字无意义敷衍评论",
+                )
+                continue
+
+            # 5. 第一层规则：纯无关问候/占位短句秒删（0 Token）
+            greeting_hit = self.hit_exact_greeting_or_noise(c.content)
+            if greeting_hit:
+                summary.rule_delete_count += 1
+                decisions_by_idx[c.index_on_page] = ReviewDecision(
+                    comment=c,
+                    action="DELETE",
+                    source="RULE_GREETING",
+                    reason=f"无关问候/占位短句[{greeting_hit}]",
+                )
+                continue
+
+            # 6. 第一层规则：强特征水词/极速版水军模板秒删（0 Token）
             direct_kw = self.hit_direct_delete_keyword(c.content)
             if direct_kw:
                 summary.rule_delete_count += 1
