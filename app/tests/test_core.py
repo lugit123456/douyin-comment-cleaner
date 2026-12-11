@@ -272,3 +272,39 @@ class TestWebConsoleAndSchedule(unittest.TestCase):
             finally:
                 svc._stop_event.set()
                 svc.sleep_guard.set_active(False)
+
+    def test_gif_only_and_jisu_spam_template_rules(self) -> None:
+        cfg = load_config()
+        cfg.llm.enabled = False
+
+        with tempfile.TemporaryDirectory() as tmp:
+            store = StateStore(db_path=Path(tmp) / "spam_rules.sqlite3")
+            engine = FilterEngine(cfg, store)
+            summary = RunSummary(dry_run=True, scan_mode="stream")
+
+            jisu_long_spam = CommentItem(
+                0,
+                "作品A",
+                "刷任务号",
+                "@爱吃香菜: [给力][给力][给力]看开屏视频广告，多互动，[比心][比心][比心]看短剧，多互动，看广告，提高真人属性，爬高楼赚币坚持就是胜利！多多看广告[赞][赞][赞]八方来财，九九同心，十全十美，万事如意，身体健康[给力][给力][给力]终于找到诀窍了。在这种大宝箱下面多评论回复，收藏转发。亲测有效[赞][666]",
+            )
+            gif_only = CommentItem(1, "作品A", "动图号", "[动图]")
+            mention_gif = CommentItem(2, "作品A", "动图号2", "@爱吃香菜: [动图][赞]")
+            blessing_template = CommentItem(3, "作品A", "水军号3", "八方来财，万事如意，身体健康！")
+            normal_comment = CommentItem(4, "作品A", "真实客户", "这套客户管理系统亲测有效，请问有部署文档吗？")
+
+            decisions = engine.evaluate_page_comments(
+                [jisu_long_spam, gif_only, mention_gif, blessing_template, normal_comment],
+                summary,
+            )
+
+            self.assertEqual(decisions[0].action, "DELETE")
+            self.assertEqual(decisions[0].source, "RULE_KEYWORD")
+            self.assertEqual(decisions[1].action, "DELETE")
+            self.assertEqual(decisions[1].source, "RULE_MEDIA")
+            self.assertEqual(decisions[2].action, "DELETE")
+            self.assertEqual(decisions[2].source, "RULE_MEDIA")
+            self.assertEqual(decisions[3].action, "DELETE")
+            self.assertEqual(decisions[3].source, "RULE_KEYWORD")
+            # 正常客户只带单个“亲测有效”且含真实咨询，绝不能被第一层规则误删
+            self.assertNotEqual(decisions[4].action, "DELETE")

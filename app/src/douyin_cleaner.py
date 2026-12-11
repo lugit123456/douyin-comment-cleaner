@@ -28,6 +28,7 @@ from .state_store import CommentItem, ReviewDecision, RunSummary
 logger = logging.getLogger("douyin_cleaner")
 
 # 基于实测 DOM 提取当前页面上尚未标记过 (data-agy-seen) 的新增评论，并为每行打上唯一锚点 data-agy-row-id
+# 兼容纯文字、文字+表情、以及「只有动图/表情包/图片（无文字节点）」的评论行
 _EXTRACT_UNSEEN_COMMENTS_JS = """
 (args) => {
     const { workTitle, startSeq } = args;
@@ -51,6 +52,11 @@ _EXTRACT_UNSEEN_COMMENTS_JS = """
                     ).trim();
                     if (emo) {
                         out += emo.startsWith('[') ? emo : `[${emo}]`;
+                    } else {
+                        const r = node.getBoundingClientRect();
+                        if (r.width >= 20 || r.height >= 20) {
+                            out += '[动图]';
+                        }
                     }
                     return;
                 }
@@ -61,39 +67,80 @@ _EXTRACT_UNSEEN_COMMENTS_JS = """
         return out.replace(/\\s+/g, ' ').trim();
     };
 
-    const textNodes = Array.from(document.querySelectorAll('[class*="comment-content-text-"]'));
-    const results = [];
+    const hasCommentMedia = (row, userEl, opsEl) => {
+        const mediaNodes = Array.from(row.querySelectorAll('img, video, canvas'));
+        for (const m of mediaNodes) {
+            if (userEl && userEl.contains(m)) continue;
+            if (opsEl && opsEl.contains(m)) continue;
+            // 排除用户头像与认证角标
+            if (m.closest('[class*="avatar"], [class*="Avatar"], [class*="badge"], [class*="icon-"]')) {
+                continue;
+            }
+            const cls = String(m.className || '').toLowerCase();
+            const src = String(m.getAttribute('src') || m.getAttribute('data-src') || '').toLowerCase();
+            const alt = String(m.getAttribute('alt') || '').trim();
+            const rect = m.getBoundingClientRect();
+            if (rect.width === 0 && rect.height === 0) continue;
+            if (
+                m.tagName.toLowerCase() === 'video' ||
+                m.tagName.toLowerCase() === 'canvas' ||
+                cls.includes('sticker') ||
+                cls.includes('gif') ||
+                cls.includes('image') ||
+                cls.includes('img') ||
+                src.includes('.gif') ||
+                src.includes('sticker') ||
+                src.includes('heic') ||
+                alt.includes('动图') ||
+                alt.includes('表情') ||
+                alt.includes('图片') ||
+                (rect.width >= 36 && rect.height >= 36)
+            ) {
+                return true;
+            }
+        }
+        return false;
+    };
 
-    for (const textEl of textNodes) {
-        // 向上定位完整包裹单条评论顶层容器（div.container-*，需同时包住左侧 .douyin-creator-interactive-checkbox、昵称与操作栏）
-        let row = textEl.parentElement;
+    // 同时从操作栏 [class*="operations-"] 和正文节点收集候选单条评论容器，防止纯动图评论因无正文节点而被漏掉
+    const anchors = Array.from(document.querySelectorAll('[class*="operations-"], [class*="comment-content-text-"]'));
+    const candidateRows = new Set();
+    for (const anchor of anchors) {
+        let cur = anchor.parentElement;
         let bestRow = null;
-        while (row && row !== document.body) {
-            const textCount = row.querySelectorAll('[class*="comment-content-text-"]').length;
-            if (textCount > 1) {
+        while (cur && cur !== document.body) {
+            const opsCount = cur.querySelectorAll('[class*="operations-"]').length;
+            if (opsCount > 1) {
                 break;
             }
-            const hasOps = !!row.querySelector('[class*="operations-"]');
-            const hasUser = !!row.querySelector('[class*="username-"]');
-            const hasCheckbox = !!row.querySelector('.douyin-creator-interactive-checkbox, input[type="checkbox"]');
+            const hasOps = opsCount === 1;
+            const hasUser = !!cur.querySelector('[class*="username-"]');
+            const hasCheckbox = !!cur.querySelector('.douyin-creator-interactive-checkbox, input[type="checkbox"]');
             if (hasOps && hasUser) {
-                bestRow = row;
+                bestRow = cur;
                 if (hasCheckbox) {
                     // 已找到包含左侧复选框的最外层单条容器 (container-sXKyMs)
                     break;
                 }
             }
-            row = row.parentElement;
+            cur = cur.parentElement;
         }
-        row = bestRow;
-        if (!row || row === document.body) continue;
+        if (bestRow && bestRow !== document.body) {
+            candidateRows.add(bestRow);
+        }
+    }
+
+    const results = [];
+    for (const row of candidateRows) {
         if (row.getAttribute('data-agy-seen') === '1') continue;
 
         const rect = row.getBoundingClientRect();
         if (rect.width === 0 || rect.height === 0) continue;
 
         const userEl = row.querySelector('[class*="username-"]');
+        const opsEl = row.querySelector('[class*="operations-"]');
         const timeEl = row.querySelector('[class*="time-"]');
+        const textEl = row.querySelector('[class*="comment-content-text-"]');
         const tagEls = userEl ? Array.from(userEl.querySelectorAll('[class*="tag-"]')) : [];
         const tags = tagEls.map(t => (t.innerText || '').trim()).filter(Boolean);
 
@@ -107,7 +154,11 @@ _EXTRACT_UNSEEN_COMMENTS_JS = """
         const isAuthor = tags.some(t => t.includes('作者') || t.includes('创作者'));
         const isPinned = tags.some(t => t.includes('置顶'));
         const pubTime = timeEl ? (timeEl.innerText || '').trim() : '';
-        const content = extractRichText(textEl);
+        let content = extractRichText(textEl);
+        const mediaOnly = !content && hasCommentMedia(row, userEl, opsEl);
+        if (mediaOnly) {
+            content = '[动图]';
+        }
 
         row.setAttribute('data-agy-seen', '1');
         if (!content) continue;

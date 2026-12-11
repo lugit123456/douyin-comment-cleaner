@@ -13,6 +13,67 @@ from .state_store import CommentItem, ReviewDecision, RunSummary, StateStore
 logger = logging.getLogger("douyin_cleaner")
 
 _PUNCT_SPACE_RE = re.compile(r"[\s,.;:!?，。；：！？、~～·…\-—_]+")
+# 剥离回复或艾特前缀（如 "@爱吃香菜: " / "@张三 "）
+_MENTION_PREFIX_RE = re.compile(r"^(?:@[^\s:：]+[\s:：]+)+")
+# 纯动图/表情包占位符
+_MEDIA_ONLY_TOKENS = (
+    "[动图]",
+    "[动画表情]",
+    "[表情]",
+    "[图片]",
+    "[sticker]",
+    "[gif]",
+    "[动图/图片]",
+)
+# 常见 Unicode Emoji 范围（用于识别无实质文字的纯 Emoji 刷屏）
+_UNICODE_EMOJI_RE = re.compile(
+    "["
+    "\U0001F300-\U0001FAFF"
+    "\U00002600-\U000027BF"
+    "\U0000FE00-\U0000FE0F"
+    "\U0000200D"
+    "]+"
+)
+# 内置极速版养号/开宝箱/刷金币/看广告强特征水军短语（单命中即 0-Token 秒删）
+_BUILTIN_STRONG_SPAM_PHRASES = (
+    "提高真人属性",
+    "开屏视频广告",
+    "多多看广告",
+    "爬高楼",
+    "大宝箱",
+    "开宝箱",
+    "领宝箱",
+    "赚币",
+    "攒币",
+    "刷金币",
+    "薅金币",
+    "看广告领",
+    "刷任务",
+    "互关互赞",
+    "互粉必回",
+)
+# 极速版刷互动/吉祥话凑字数模板信号词（同一条评论命中 >= 2 个即判定水军模板）
+_SPAM_TEMPLATE_SIGNALS = (
+    "看广告",
+    "看短剧",
+    "多互动",
+    "多评论回复",
+    "收藏转发",
+    "坚持就是胜利",
+    "终于找到诀窍",
+    "亲测有效",
+    "八方来财",
+    "九九同心",
+    "十全十美",
+    "万事如意",
+    "身体健康",
+    "真人属性",
+    "极速版",
+)
+
+
+def _strip_mention_prefix(text: str) -> str:
+    return _MENTION_PREFIX_RE.sub("", text.strip()).strip()
 
 
 class FilterEngine:
@@ -23,24 +84,55 @@ class FilterEngine:
         self.store = store
         self.llm = LLMReviewer(cfg.llm)
 
-    def is_pure_emoji_spam(self, text: str) -> bool:
-        """判断是否整条评论仅由配置的表情/符号重复构成，不含任何实质文字."""
-        raw = text.strip()
-        if not raw or not self.cfg.rules.pure_emoji_tokens:
+    def is_pure_media_spam(self, text: str) -> bool:
+        """判断是否整条评论仅为动图/表情包/图片（允许前置 @某人），不含任何实质文字."""
+        raw = _strip_mention_prefix(text)
+        if not raw:
             return False
         remained = raw
-        # 按长度降序替换，防止短词切碎长表情码
+        hit_media = False
+        for token in _MEDIA_ONLY_TOKENS:
+            if token in remained:
+                hit_media = True
+                remained = remained.replace(token, "")
+        if not hit_media:
+            return False
+        # 若还混着配置的纯表情符号或 Unicode Emoji，一并剥离后检查是否无任何实质文字
         for token in sorted(self.cfg.rules.pure_emoji_tokens, key=len, reverse=True):
             if token:
                 remained = remained.replace(token, "")
+        remained = _UNICODE_EMOJI_RE.sub("", remained)
+        remained = _PUNCT_SPACE_RE.sub("", remained)
+        return remained == ""
+
+    def is_pure_emoji_spam(self, text: str) -> bool:
+        """判断是否整条评论仅由表情/符号重复构成（允许前置 @某人），不含任何实质文字."""
+        raw = _strip_mention_prefix(text)
+        if not raw:
+            return False
+        remained = raw
+        # 按长度降序替换配置的纯表情 token，防止短词切碎长表情码
+        for token in sorted(self.cfg.rules.pure_emoji_tokens, key=len, reverse=True):
+            if token:
+                remained = remained.replace(token, "")
+        # 同时剥离纯动图占位和 Unicode Emoji
+        for token in _MEDIA_ONLY_TOKENS:
+            remained = remained.replace(token, "")
+        remained = _UNICODE_EMOJI_RE.sub("", remained)
         remained = _PUNCT_SPACE_RE.sub("", remained)
         return remained == ""
 
     def hit_direct_delete_keyword(self, text: str) -> str | None:
-        """命中强特征水词则返回该词，否则返回 None."""
+        """命中强特征水词（用户配置或内置极速版刷任务/大宝箱模板）则返回命中说明，否则返回 None."""
         for kw in self.cfg.rules.direct_delete_keywords:
             if kw and kw in text:
                 return kw
+        for phrase in _BUILTIN_STRONG_SPAM_PHRASES:
+            if phrase in text:
+                return phrase
+        matched_signals = [sig for sig in _SPAM_TEMPLATE_SIGNALS if sig in text]
+        if len(matched_signals) >= 2:
+            return f"水军模板({matched_signals[0]}+{matched_signals[1]})"
         return None
 
     def hit_ai_review_keyword(self, text: str) -> str | None:
@@ -88,7 +180,18 @@ class FilterEngine:
                 )
                 continue
 
-            # 2. 第一层规则：纯表情刷屏秒删
+            # 2. 第一层规则：纯动图/表情包秒删（0 Token）
+            if self.is_pure_media_spam(c.content):
+                summary.rule_delete_count += 1
+                decisions_by_idx[c.index_on_page] = ReviewDecision(
+                    comment=c,
+                    action="DELETE",
+                    source="RULE_MEDIA",
+                    reason="纯动图/表情包评论",
+                )
+                continue
+
+            # 3. 第一层规则：纯表情刷屏秒删（0 Token）
             if self.is_pure_emoji_spam(c.content):
                 summary.rule_delete_count += 1
                 decisions_by_idx[c.index_on_page] = ReviewDecision(
@@ -99,7 +202,7 @@ class FilterEngine:
                 )
                 continue
 
-            # 3. 第一层规则：强特征水词秒删
+            # 4. 第一层规则：强特征水词/极速版水军模板秒删（0 Token）
             direct_kw = self.hit_direct_delete_keyword(c.content)
             if direct_kw:
                 summary.rule_delete_count += 1
