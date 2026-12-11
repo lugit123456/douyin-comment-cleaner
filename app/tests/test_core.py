@@ -16,7 +16,8 @@ from src.state_store import CommentItem, ReviewDecision, RunSummary, StateStore
 class TestCleanerCore(unittest.TestCase):
     def test_config_and_two_tier_funnel(self) -> None:
         cfg = load_config()
-        cfg.llm.enabled = False  # 离线单测不发真实网络请求
+        cfg.llm.enabled = True
+        cfg.llm.api_key = ""  # 开启大模型但未配有效 API Key，离线验证安全 SKIP 不发真实请求
 
         with tempfile.TemporaryDirectory() as tmp:
             store = StateStore(db_path=Path(tmp) / "test.sqlite3")
@@ -275,7 +276,8 @@ class TestWebConsoleAndSchedule(unittest.TestCase):
 
     def test_gif_only_and_jisu_spam_template_rules(self) -> None:
         cfg = load_config()
-        cfg.llm.enabled = False
+        cfg.llm.enabled = True
+        cfg.llm.api_key = ""  # 离线测试模糊词安全 SKIP
 
         with tempfile.TemporaryDirectory() as tmp:
             store = StateStore(db_path=Path(tmp) / "spam_rules.sqlite3")
@@ -295,11 +297,13 @@ class TestWebConsoleAndSchedule(unittest.TestCase):
             single_char_q = CommentItem(5, "作品A", "提问号", "啥？")
             greeting_only = CommentItem(6, "作品A", "问候号", "上午好[666][666]")
             greeting_with_q = CommentItem(7, "作品A", "客户号", "上午好，请问这套系统怎么收费？")
-            human_praise = CommentItem(8, "作品A", "真实用户1", "支持一下主播，很有脑子，不错很欣赏你，给你点赞👍👍👍")
+            human_praise = CommentItem(8, "作品A", "真实用户1", "支持一下主播，很有脑子，不错很欣赏你，给你点赞👍")
             human_detail = CommentItem(9, "作品A", "真实用户2", "博主讲的挺详细[赞]点赞")
             human_wool = CommentItem(10, "作品A", "真实用户3", "羊毛已薅")
             doubao_discuss = CommentItem(11, "作品A", "真实用户4", "豆包里能选别家模型，这个挺大方")
             active_acct = CommentItem(12, "作品A", "养号水军", "活跃账号[OK][OK]")
+            excess_emoji_text = CommentItem(13, "作品A", "多表情水军", "世界那么大，好想去看看[赞][赞][赞]")
+            excess_unicode_emoji = CommentItem(14, "作品A", "多表情水军2", "真不错👍👍👍")
 
             decisions = engine.evaluate_page_comments(
                 [
@@ -316,11 +320,13 @@ class TestWebConsoleAndSchedule(unittest.TestCase):
                     human_wool,
                     doubao_discuss,
                     active_acct,
+                    excess_emoji_text,
+                    excess_unicode_emoji,
                 ],
                 summary,
             )
 
-            self.assertEqual((decisions[0].action, decisions[0].source), ("DELETE", "RULE_KEYWORD"))
+            self.assertEqual(decisions[0].action, "DELETE")
             self.assertEqual((decisions[1].action, decisions[1].source), ("DELETE", "RULE_MEDIA"))
             self.assertEqual((decisions[2].action, decisions[2].source), ("DELETE", "RULE_MEDIA"))
             self.assertEqual((decisions[3].action, decisions[3].source), ("DELETE", "RULE_EMOJI"))
@@ -330,14 +336,31 @@ class TestWebConsoleAndSchedule(unittest.TestCase):
             # 纯上午好/下午好直删，但带业务提问的必须放行保留
             self.assertEqual((decisions[6].action, decisions[6].source), ("DELETE", "RULE_GREETING"))
             self.assertEqual(decisions[7].action, "KEEP")
-            # 正常人类夸赞/调侃未命中风险词，在兜底模式下直接 KEEP 不耗大模型 Token
+            # 正常人类夸赞/调侃（表情<3个）未命中风险词，直接 KEEP 不耗大模型 Token
             self.assertEqual(decisions[8].action, "KEEP")
             self.assertEqual(decisions[9].action, "KEEP")
             self.assertEqual(decisions[10].action, "KEEP")
-            # 豆包已移至第二层模糊词：大模型关闭时安全 SKIP，绝不误删
+            # 豆包在第二层模糊词：开启大模型但未配 Key 时安全 SKIP，绝不误删
             self.assertEqual(decisions[11].action, "SKIP")
             # 活跃账号 0-Token 直删
             self.assertEqual((decisions[12].action, decisions[12].source), ("DELETE", "RULE_KEYWORD"))
+            # 一句话中出现 >= 3 个表情（方括号或 Unicode Emoji）直接 0-Token 秒删
+            self.assertEqual((decisions[13].action, decisions[13].source), ("DELETE", "RULE_EMOJI_EXCESS"))
+            self.assertEqual((decisions[14].action, decisions[14].source), ("DELETE", "RULE_EMOJI_EXCESS"))
+
+            # 测试「关闭大模型开关」：完全纯关键词/规则模式，连模糊词豆包也直接 KEEP 而不走大模型
+            cfg.llm.enabled = False
+            engine_no_llm = FilterEngine(cfg, store)
+            summary_no_llm = RunSummary(dry_run=True, scan_mode="stream")
+            d_no_llm = engine_no_llm.evaluate_page_comments(
+                [
+                    CommentItem(20, "作品A", "用户A", "小豆没有用过，一直都是用豆包[捂脸]"),
+                    CommentItem(21, "作品A", "水军B", "豆包太强大了[赞][赞][赞]"),
+                ],
+                summary_no_llm,
+            )
+            self.assertEqual(d_no_llm[0].action, "KEEP")
+            self.assertEqual((d_no_llm[1].action, d_no_llm[1].source), ("DELETE", "RULE_EMOJI_EXCESS"))
 
     def test_auto_learn_keyword_promotion_and_safeguards(self) -> None:
         import shutil

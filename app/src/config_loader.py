@@ -63,6 +63,7 @@ class RulesConfig:
     review_all_new_in_stream_mode: bool = False
     auto_learn_keywords: bool = True
     auto_learn_min_hits: int = 2
+    max_emojis_before_delete: int = 3  # 一句话中出现 >= N 个表情直接 0-Token 秒删（0=不限制）
 
 
 @dataclass
@@ -176,6 +177,7 @@ def load_config(config_path: Path | None = None) -> AppConfig:
         review_all_new_in_stream_mode=bool(rules_raw.get("review_all_new_in_stream_mode", False)),
         auto_learn_keywords=bool(rules_raw.get("auto_learn_keywords", True)),
         auto_learn_min_hits=max(1, min(10, int(rules_raw.get("auto_learn_min_hits", 2)))),
+        max_emojis_before_delete=max(0, int(rules_raw.get("max_emojis_before_delete", 3))),
     )
 
     llm_raw = raw.get("llm") or {}

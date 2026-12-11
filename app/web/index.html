@@ -195,24 +195,33 @@
           <div class="form-grid-3">
             <div class="sub-box">
               <h4>水贴关键词词库（用顿号或逗号分隔）</h4>
-              <label class="field-label">强特征水词（命中直接秒删，大模型挂了也照常删）</label>
+              <label class="field-label">强特征水词（命中直接秒删，不耗大模型）</label>
               <textarea id="directKeywords" class="textarea" rows="2"></textarea>
-              <label class="field-label">纯表情/动图补充符号（已自动支持所有 [表情] 与纯动图）</label>
+              <label class="field-label">纯表情/动图补充符号（已自动支持所有 [表情] 与纯动图直删）</label>
               <textarea id="emojiTokens" class="textarea" rows="2"></textarea>
-              <label class="field-label">模糊词 / 多产品复核词（如 豆包、WorkBuddy 等，命中后交大模型兜底）</label>
-              <textarea id="aiKeywords" class="textarea" rows="3"></textarea>
+              <div class="freq-group mt-8">
+                <span>单条评论表情数 ≥</span>
+                <input type="number" id="maxEmojisBeforeDelete" class="input input-xs" min="0" max="20" value="3" />
+                <span>个时直接秒删（0=不限制）</span>
+              </div>
+              <label class="field-label mt-8">模糊词 / 多产品复核词（开启大模型时生效，如 豆包、WorkBuddy）</label>
+              <textarea id="aiKeywords" class="textarea" rows="2"></textarea>
               <label class="check-inline mt-8">
                 <input type="checkbox" id="autoLearnKeywords" checked />
-                <span>AI 发现新水军词满 2 次后自动回填到上方直删词库（越用越省大模型；手动删掉的词不会再自动加回）</span>
+                <span>AI 发现新水军词满 2 次后自动回填到上方直删词库（手动删掉后不再加回）</span>
               </label>
               <label class="check-inline mt-8">
                 <input type="checkbox" id="reviewAllWithLlm" />
-                <span>全量评论都送大模型审核（关闭时仅上方模糊/产品词触发大模型兜底，推荐关闭）</span>
+                <span>全量评论都送大模型审核（关闭时仅上方模糊/产品词触发大模型，推荐关闭）</span>
               </label>
             </div>
 
             <div class="sub-box">
-              <h4>中转站大模型配置（防误删核心）</h4>
+              <h4>中转站大模型配置（可关闭，全走关键词）</h4>
+              <label class="check-inline mb-8">
+                <input type="checkbox" id="llmEnabled" checked />
+                <span>启用大模型审核（取消勾选后完全不调用大模型，100% 走关键词/表情/动图规则）</span>
+              </label>
               <label class="field-label">中转站 API 地址 (Base URL)</label>
               <input type="text" id="llmBaseUrl" class="input" placeholder="https://xxx.com/v1" />
               <label class="field-label">API Key</label>

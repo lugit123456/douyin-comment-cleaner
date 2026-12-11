@@ -440,6 +440,8 @@ class CleanerSchedulerService:
                     cfg.rules.auto_learn_keywords = bool(r_in["auto_learn_keywords"])
                 if "auto_learn_min_hits" in r_in:
                     cfg.rules.auto_learn_min_hits = max(1, min(10, int(r_in["auto_learn_min_hits"])))
+                if "max_emojis_before_delete" in r_in:
+                    cfg.rules.max_emojis_before_delete = max(0, int(r_in["max_emojis_before_delete"]))
 
             l_in = payload.get("llm") or {}
             if l_in:

@@ -37,6 +37,13 @@ _UNICODE_EMOJI_RE = re.compile(
     "\U0000200D"
     "]+"
 )
+# 单个可见 Unicode Emoji 字符（不含变体选择符与零宽连接符，用于准确统计表情个数，例如 👍👍👍 计为 3）
+_SINGLE_UNICODE_EMOJI_RE = re.compile(
+    "["
+    "\U0001F300-\U0001FAFF"
+    "\U00002600-\U000027BF"
+    "]"
+)
 # 纯无关问候 / 占位短句（整句匹配：仅当去掉 @、表情与标点后整条就是这些词时才删，避免误删带业务提问的评论）
 _EXACT_GREETING_OR_NOISE = frozenset(
     {
@@ -273,6 +280,16 @@ class FilterEngine:
             return False
         return _strip_emojis_and_punct(raw, self.cfg.rules.pure_emoji_tokens) == ""
 
+    def count_emojis(self, text: str) -> int:
+        """统计评论中出现的表情总数（抖音 [xxx] 表情 + Unicode Emoji 单个计数）."""
+        raw = _strip_mention_prefix(text)
+        if not raw:
+            return 0
+        bracket_count = len(_BRACKET_EMOJI_RE.findall(raw))
+        without_brackets = _BRACKET_EMOJI_RE.sub("", raw)
+        unicode_count = len(_SINGLE_UNICODE_EMOJI_RE.findall(without_brackets))
+        return bracket_count + unicode_count
+
     def is_single_char_non_question_spam(self, text: str) -> bool:
         """判断是否去掉表情与标点后仅剩 1 个字符且非问句（如 '高'、'强'、'6'、'赞'）."""
         raw = _strip_mention_prefix(text)
@@ -370,6 +387,20 @@ class FilterEngine:
                 )
                 continue
 
+            # 3.5 第一层规则：一句话中表情数量 >= 阈值（默认 3 个）直接秒删（0 Token）
+            emoji_limit = self.cfg.rules.max_emojis_before_delete
+            if emoji_limit > 0:
+                emoji_cnt = self.count_emojis(c.content)
+                if emoji_cnt >= emoji_limit:
+                    summary.rule_delete_count += 1
+                    decisions_by_idx[c.index_on_page] = ReviewDecision(
+                        comment=c,
+                        action="DELETE",
+                        source="RULE_EMOJI_EXCESS",
+                        reason=f"含过多表情({emoji_cnt}个>={emoji_limit}个)",
+                    )
+                    continue
+
             # 4. 第一层规则：纯 1 个字且非问句秒删（0 Token）
             if self.is_single_char_non_question_spam(c.content):
                 summary.rule_delete_count += 1
@@ -405,7 +436,16 @@ class FilterEngine:
                 )
                 continue
 
-            # 4. 第二层：判断是否需要送中转站大模型审核
+            # 7. 第二层：判断是否需要送中转站大模型审核（若已关闭大模型开关，则纯走关键词，未命中直删的直接保留）
+            if not self.cfg.llm.enabled:
+                decisions_by_idx[c.index_on_page] = ReviewDecision(
+                    comment=c,
+                    action="KEEP",
+                    source="RULE_PASS",
+                    reason="纯关键词模式：未命中直删规则",
+                )
+                continue
+
             should_ask_llm = (
                 self.cfg.cleaner.scan_mode == "stream"
                 and self.cfg.rules.review_all_new_in_stream_mode

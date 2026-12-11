@@ -126,10 +126,13 @@
     $("directKeywords").value = (r.direct_delete_keywords || []).join("、");
     $("emojiTokens").value = (r.pure_emoji_tokens || []).join("、");
     $("aiKeywords").value = (r.ai_review_keywords || []).join("、");
+    $("maxEmojisBeforeDelete").value =
+      r.max_emojis_before_delete !== undefined ? r.max_emojis_before_delete : 3;
     $("autoLearnKeywords").checked = r.auto_learn_keywords !== false;
     $("reviewAllWithLlm").checked = Boolean(r.review_all_new_in_stream_mode);
 
     const l = cfg.llm || {};
+    $("llmEnabled").checked = l.enabled !== false;
     $("llmBaseUrl").value = l.base_url || "";
     $("llmApiKey").value = l.api_key || "";
     $("llmModel").value = l.model || "gemini-2.5-flash";
@@ -164,11 +167,12 @@
         direct_delete_keywords: splitTokens($("directKeywords").value),
         pure_emoji_tokens: splitTokens($("emojiTokens").value),
         ai_review_keywords: splitTokens($("aiKeywords").value),
+        max_emojis_before_delete: parseInt($("maxEmojisBeforeDelete").value || "0", 10),
         auto_learn_keywords: $("autoLearnKeywords").checked,
         review_all_new_in_stream_mode: $("reviewAllWithLlm").checked,
       },
       llm: {
-        enabled: true,
+        enabled: $("llmEnabled").checked,
         base_url: $("llmBaseUrl").value.trim(),
         api_key: $("llmApiKey").value.trim(),
         model: $("llmModel").value.trim(),
