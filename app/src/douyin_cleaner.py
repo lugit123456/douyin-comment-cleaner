@@ -596,8 +596,15 @@ class DouyinCommentCleaner:
                         return False
             return True
 
+        # 确定本作品最大下拉批次数：
+        # 当关闭「增量极速扫描」或 max_batches<=0 时，不设 15 屏限制，一直刷到真正触底或达到单轮限删上限（安全硬上限 500 批 ≈ 5000 条）
+        if not self.cfg.cleaner.incremental_stop_enabled or max_batches <= 0:
+            effective_max_batches = 500
+        else:
+            effective_max_batches = max(max_batches, 100)
+
         try:
-            for batch_no in range(1, max_batches + 1):
+            for batch_no in range(1, effective_max_batches + 1):
                 if abort_work or self._reached_delete_cap(summary):
                     if self._reached_delete_cap(summary):
                         logger.info(
@@ -634,13 +641,13 @@ class DouyinCommentCleaner:
                 ]
 
                 if not new_comments:
-                    if empty_scrolls >= 2:
+                    if empty_scrolls >= 3:
                         logger.info("《%s》已滚动到底部无更多新评论（共扫描 %d 条评论）。", work_title, total_seen_rows)
                         break
                     empty_scrolls += 1
                     page.evaluate("window.scrollTo({ top: document.body.scrollHeight, behavior: 'smooth' })")
-                    page.mouse.wheel(0, random.randint(900, 1400))
-                    human_delay(1.8, 2.8)
+                    page.mouse.wheel(0, random.randint(1000, 1500))
+                    human_delay(2.2, 3.2)
                     continue
 
                 empty_scrolls = 0

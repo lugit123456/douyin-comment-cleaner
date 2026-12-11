@@ -33,8 +33,8 @@ cleaner:
   # 运行期间是否阻止电脑因无操作自动进入空闲休眠（Mac/Windows 均支持）
   prevent_sleep: true
 
-  # 模式 A (stream) 下，每个作品单次巡检最多向后翻多少页（每页 20 条，15 页即扫描最新 300 条评论）
-  max_pages_per_work: 15
+  # 单作品最多下拉加载批次数（0 = 不限制，一直刷到底 / 触发增量水位线 / 达到单轮限删上限为止）
+  max_pages_per_work: 0
 
   # 模式 B (keyword) 下，单个关键词最多循环删除多少轮（防异常死循环）
   max_rounds_per_keyword: 20

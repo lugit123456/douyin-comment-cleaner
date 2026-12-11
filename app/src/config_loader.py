@@ -32,7 +32,7 @@ class CleanerConfig:
     active_start_time: str = "08:00"
     active_end_time: str = "23:59"
     prevent_sleep: bool = True
-    max_pages_per_work: int = 15
+    max_pages_per_work: int = 0        # 0 = 不限制下拉屏数（一直刷到底 / 触发增量水位线 / 达到单轮限删上限为止）
     max_rounds_per_keyword: int = 20
     interval_minutes: int = 60
     protect_author_and_pinned: bool = True
@@ -145,7 +145,7 @@ def load_config(config_path: Path | None = None) -> AppConfig:
         active_start_time=str(cleaner_raw.get("active_start_time", "08:00")).strip() or "08:00",
         active_end_time=str(cleaner_raw.get("active_end_time", "23:59")).strip() or "23:59",
         prevent_sleep=bool(cleaner_raw.get("prevent_sleep", True)),
-        max_pages_per_work=max(1, int(cleaner_raw.get("max_pages_per_work", 15))),
+        max_pages_per_work=max(0, int(cleaner_raw.get("max_pages_per_work", 0))),
         max_rounds_per_keyword=max(1, int(cleaner_raw.get("max_rounds_per_keyword", 20))),
         interval_minutes=max(1, int(cleaner_raw.get("interval_minutes", 60))),
         protect_author_and_pinned=bool(cleaner_raw.get("protect_author_and_pinned", True)),

@@ -405,7 +405,7 @@ class CleanerSchedulerService:
                 if "scan_mode" in c_in and c_in["scan_mode"] in ("stream", "keyword"):
                     cfg.cleaner.scan_mode = c_in["scan_mode"]
                 if "max_pages_per_work" in c_in:
-                    cfg.cleaner.max_pages_per_work = max(1, int(c_in["max_pages_per_work"]))
+                    cfg.cleaner.max_pages_per_work = max(0, int(c_in["max_pages_per_work"]))
                 if "max_works_per_cycle" in c_in:
                     cfg.cleaner.max_works_per_cycle = max(0, int(c_in["max_works_per_cycle"]))
                 if "work_rest_min_sec" in c_in:
