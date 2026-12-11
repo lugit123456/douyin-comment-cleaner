@@ -4,9 +4,10 @@ from __future__ import annotations
 
 import logging
 import re
+from pathlib import Path
 from typing import List
 
-from .config_loader import AppConfig
+from .config_loader import AppConfig, save_config
 from .llm_reviewer import LLMReviewer
 from .state_store import CommentItem, ReviewDecision, RunSummary, StateStore
 
@@ -139,13 +140,122 @@ def _strip_emojis_and_punct(text: str, extra_tokens: List[str] | None = None) ->
     return remained
 
 
+# AI 自动沉淀直删词的通用正常词黑名单（包含其中任意词的短语均不允许自动回填，严防误杀正常评论）
+_AUTO_LEARN_FORBIDDEN_SUBSTRINGS = (
+    "主播",
+    "博主",
+    "视频",
+    "分享",
+    "系统",
+    "客户",
+    "价格",
+    "收费",
+    "多少钱",
+    "教程",
+    "模板",
+    "怎么",
+    "请问",
+    "推荐",
+    "感谢",
+    "谢谢",
+    "支持",
+    "点赞",
+    "不错",
+    "实用",
+    "专业",
+    "详细",
+    "模型",
+    "软件",
+    "工具",
+    "老师",
+    "学习",
+    "可以",
+    "很好",
+    "太好",
+    "真的",
+    "非常",
+    "这个",
+    "那个",
+    "什么",
+    "没有",
+    "好用",
+    "厉害",
+    "强大",
+)
+
+
 class FilterEngine:
     """编排本地规则与中转站大模型的双层评论审核漏斗."""
 
-    def __init__(self, cfg: AppConfig, store: StateStore) -> None:
+    def __init__(
+        self,
+        cfg: AppConfig,
+        store: StateStore,
+        config_path: Path | None = None,
+    ) -> None:
         self.cfg = cfg
         self.store = store
+        self.config_path = config_path
         self.llm = LLMReviewer(cfg.llm)
+
+    def _sanitize_learned_keyword(self, raw_kw: str, comment_text: str) -> str | None:
+        """对大模型提议的候选水词执行严格安全校验，防止误把产品名/日常词写进直删库."""
+        kw = raw_kw.strip().strip(".,;:!?，。；：！？、\"'“”‘’()（）[]【】")
+        if not kw or len(kw) < 3 or len(kw) > 10:
+            return None
+        if any(ch in kw for ch in ("\n", "\r", "[", "]", "@", " ")):
+            return None
+        if kw.isdigit():
+            return None
+        # 必须真实出现在原评论中（防大模型幻觉编词）
+        if kw not in comment_text:
+            return None
+        # 已在直删词或内置强词中则无需重复学习
+        if kw in self.cfg.rules.direct_delete_keywords or kw in _BUILTIN_STRONG_SPAM_PHRASES:
+            return None
+        # 严禁与模糊词/产品名重叠（如 豆包、WorkBuddy 等必须留在第二层由 AI 判断）
+        kw_lower = kw.lower()
+        for review_kw in self.cfg.rules.ai_review_keywords:
+            rk = review_kw.strip().lower()
+            if rk and len(rk) >= 2 and (rk == kw_lower or rk in kw_lower or kw_lower in rk):
+                return None
+        # 严禁包含常见正常交流词汇
+        if any(bad in kw for bad in _AUTO_LEARN_FORBIDDEN_SUBSTRINGS):
+            return None
+        # 严禁命中历史已审保留的真实用户评论（终极 0 误杀防线）
+        if self.store.has_kept_comment_containing(kw):
+            return None
+        return kw
+
+    def _maybe_learn_keyword(self, suggested_kw: str, comment_text: str) -> None:
+        """记录 AI 提议的高特征水词，累计达到阈值后自动回填到 direct_delete_keywords 并落盘."""
+        if not self.cfg.rules.auto_learn_keywords or not suggested_kw:
+            return
+        kw = self._sanitize_learned_keyword(suggested_kw, comment_text)
+        if not kw:
+            return
+        min_hits = max(1, int(self.cfg.rules.auto_learn_min_hits))
+        hits, promoted = self.store.record_keyword_candidate(kw, comment_text, min_hits=min_hits)
+        if promoted:
+            if kw not in self.cfg.rules.direct_delete_keywords:
+                self.cfg.rules.direct_delete_keywords.append(kw)
+                try:
+                    save_config(self.cfg, self.config_path)
+                except Exception as exc:
+                    logger.warning("自动回填新直删词 [%s] 写回配置文件失败: %s", kw, exc)
+            logger.info(
+                "🧠 AI 自动回填新直删词 [%s]（累计命中 %d 次）-> 已写入强特征水词库，后续 0-Token 直删！",
+                kw,
+                hits,
+            )
+        elif hits > 0 and hits < min_hits:
+            logger.info(
+                "💡 AI 发现疑似新水词候选 [%s]（累计 %d/%d 次，满 %d 次将自动加入直删词库）",
+                kw,
+                hits,
+                min_hits,
+                min_hits,
+            )
 
     def is_pure_media_spam(self, text: str) -> bool:
         """判断是否整条评论仅为动图/表情包/图片（允许前置 @某人），不含任何实质文字."""
@@ -344,6 +454,7 @@ class FilterEngine:
                                 source="LLM",
                                 reason=v.reason,
                             )
+                            self._maybe_learn_keyword(v.suggested_keyword, c.content)
                         else:
                             summary.llm_keep_count += 1
                             decisions_by_idx[c.index_on_page] = ReviewDecision(

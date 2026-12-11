@@ -126,6 +126,7 @@
     $("directKeywords").value = (r.direct_delete_keywords || []).join("、");
     $("emojiTokens").value = (r.pure_emoji_tokens || []).join("、");
     $("aiKeywords").value = (r.ai_review_keywords || []).join("、");
+    $("autoLearnKeywords").checked = r.auto_learn_keywords !== false;
     $("reviewAllWithLlm").checked = Boolean(r.review_all_new_in_stream_mode);
 
     const l = cfg.llm || {};
@@ -163,6 +164,7 @@
         direct_delete_keywords: splitTokens($("directKeywords").value),
         pure_emoji_tokens: splitTokens($("emojiTokens").value),
         ai_review_keywords: splitTokens($("aiKeywords").value),
+        auto_learn_keywords: $("autoLearnKeywords").checked,
         review_all_new_in_stream_mode: $("reviewAllWithLlm").checked,
       },
       llm: {
@@ -324,6 +326,17 @@
     if (!formInitialized && d.config) {
       populateConfigForm(d.config);
       formInitialized = true;
+    } else if (
+      formInitialized &&
+      d.config &&
+      d.config.rules &&
+      document.activeElement !== $("directKeywords")
+    ) {
+      const serverKws = d.config.rules.direct_delete_keywords || [];
+      const localKws = splitTokens($("directKeywords").value);
+      if (serverKws.length > localKws.length) {
+        $("directKeywords").value = serverKws.join("、");
+      }
     }
 
     // 当产生新的执行或删除计数变化时，自动刷新删除记录分页表（保持用户当前页码与筛选）

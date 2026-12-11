@@ -124,6 +124,92 @@ class StateStore:
                 ON deleted_logs (work_title, id DESC)
                 """
             )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS learned_keyword_candidates (
+                    keyword TEXT PRIMARY KEY,
+                    hit_count INTEGER NOT NULL DEFAULT 0,
+                    sample_comment TEXT NOT NULL DEFAULT '',
+                    promoted INTEGER NOT NULL DEFAULT 0,
+                    ignored INTEGER NOT NULL DEFAULT 0,
+                    updated_at TEXT NOT NULL
+                )
+                """
+            )
+
+    def has_kept_comment_containing(self, keyword: str) -> bool:
+        """检查历史已审保留的真实用户评论中是否包含该关键词（用于防止自动回填误杀正常用户）."""
+        kw = keyword.strip()
+        if not kw:
+            return True
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT 1 FROM kept_comments WHERE instr(content, ?) > 0 LIMIT 1",
+                (kw,),
+            ).fetchone()
+        return row is not None
+
+    def record_keyword_candidate(
+        self,
+        keyword: str,
+        sample_comment: str,
+        min_hits: int = 2,
+    ) -> tuple[int, bool]:
+        """累加 AI 提议的新水军候选词命中次数。返回 (当前累计次数, 本次是否刚达到回填阈值)."""
+        kw = keyword.strip()
+        if not kw:
+            return (0, False)
+        now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        sample = sample_comment.strip()[:120]
+        threshold = max(1, int(min_hits))
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT hit_count, promoted, ignored FROM learned_keyword_candidates WHERE keyword = ?",
+                (kw,),
+            ).fetchone()
+            if row:
+                old_hits, promoted, ignored = int(row[0]), int(row[1]), int(row[2])
+                if ignored or promoted:
+                    return (old_hits, False)
+                new_hits = old_hits + 1
+                should_promote = new_hits >= threshold
+                conn.execute(
+                    """
+                    UPDATE learned_keyword_candidates
+                    SET hit_count = ?, sample_comment = ?, promoted = ?, updated_at = ?
+                    WHERE keyword = ?
+                    """,
+                    (new_hits, sample, 1 if should_promote else 0, now_str, kw),
+                )
+                return (new_hits, should_promote)
+            should_promote = 1 >= threshold
+            conn.execute(
+                """
+                INSERT INTO learned_keyword_candidates
+                (keyword, hit_count, sample_comment, promoted, ignored, updated_at)
+                VALUES (?, ?, ?, ?, 0, ?)
+                """,
+                (kw, 1, sample, 1 if should_promote else 0, now_str),
+            )
+            return (1, should_promote)
+
+    def mark_removed_keywords_ignored(self, removed_keywords: List[str]) -> None:
+        """用户手动从直删词库删除某词时，将其标为忽略，避免 AI 后续再自动加回."""
+        clean = [str(k).strip() for k in removed_keywords if str(k).strip()]
+        if not clean:
+            return
+        now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        with self._connect() as conn:
+            for kw in clean:
+                conn.execute(
+                    """
+                    INSERT INTO learned_keyword_candidates
+                    (keyword, hit_count, sample_comment, promoted, ignored, updated_at)
+                    VALUES (?, 0, '', 0, 1, ?)
+                    ON CONFLICT(keyword) DO UPDATE SET ignored = 1, promoted = 0, updated_at = ?
+                    """,
+                    (kw, now_str, now_str),
+                )
 
     def get_kept_fingerprints(self, fingerprints: List[str]) -> Set[str]:
         """批量查询哪些评论已经在历史巡检中被判定为【保留】."""

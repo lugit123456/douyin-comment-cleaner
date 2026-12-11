@@ -202,6 +202,10 @@
               <label class="field-label">模糊词 / 多产品复核词（如 豆包、WorkBuddy 等，命中后交大模型兜底）</label>
               <textarea id="aiKeywords" class="textarea" rows="3"></textarea>
               <label class="check-inline mt-8">
+                <input type="checkbox" id="autoLearnKeywords" checked />
+                <span>AI 发现新水军词满 2 次后自动回填到上方直删词库（越用越省大模型；手动删掉的词不会再自动加回）</span>
+              </label>
+              <label class="check-inline mt-8">
                 <input type="checkbox" id="reviewAllWithLlm" />
                 <span>全量评论都送大模型审核（关闭时仅上方模糊/产品词触发大模型兜底，推荐关闭）</span>
               </label>

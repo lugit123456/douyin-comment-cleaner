@@ -129,6 +129,10 @@ rules:
   #   true  - 所有新评论都送大模型审核（消耗更多 Token，且更容易误删简短好评）
   review_all_new_in_stream_mode: false
 
+  # AI 词库自学习：同一高特征水军短语（3~10字，非产品名/日常词且未在正常评论中出现）被大模型判删达到阈值后，自动回填到上方直删词库
+  auto_learn_keywords: true
+  auto_learn_min_hits: 2
+
 # 5. 中转站大模型 API 配置（兼容所有 OpenAI /v1/chat/completions 格式接口）
 llm:
   enabled: true

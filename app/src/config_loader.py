@@ -61,6 +61,8 @@ class RulesConfig:
     direct_delete_keywords: List[str] = field(default_factory=list)
     ai_review_keywords: List[str] = field(default_factory=list)
     review_all_new_in_stream_mode: bool = False
+    auto_learn_keywords: bool = True
+    auto_learn_min_hits: int = 2
 
 
 @dataclass
@@ -172,6 +174,8 @@ def load_config(config_path: Path | None = None) -> AppConfig:
         direct_delete_keywords=[str(x) for x in (rules_raw.get("direct_delete_keywords") or [])],
         ai_review_keywords=[str(x) for x in (rules_raw.get("ai_review_keywords") or [])],
         review_all_new_in_stream_mode=bool(rules_raw.get("review_all_new_in_stream_mode", False)),
+        auto_learn_keywords=bool(rules_raw.get("auto_learn_keywords", True)),
+        auto_learn_min_hits=max(1, min(10, int(rules_raw.get("auto_learn_min_hits", 2)))),
     )
 
     llm_raw = raw.get("llm") or {}

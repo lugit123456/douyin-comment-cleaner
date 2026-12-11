@@ -27,6 +27,7 @@ class LLMVerdict:
     is_spam: bool
     is_high_intent: bool
     reason: str
+    suggested_keyword: str = ""
 
 
 def _build_endpoint(base_url: str) -> str:
@@ -86,8 +87,11 @@ class LLMReviewer:
             "1. 询问价格、合作方式、部署/用法、求教程、求模板、求链接、求私信等（此类请同时标记 is_high_intent: true）；\n"
             "2. 结合视频内容讨论具体产品特性、优缺点、功能细节（例如讨论某软件能选别家模型、电脑耗电、录入字段多、价格划算等，哪怕提到了产品名也必须保留！）；\n"
             "3. 像真实人类的自然好评、支持主播、夸奖讲解详细/专业/实用、感谢分享、或带人情味的简短调侃（如'支持一下主播，很有脑子'、'博主讲的挺详细'、'说的很专业'、'羊毛已薅'等），一律保留！\n\n"
+            "【可选字段 suggested_keyword（高确定性水词提取）】：\n"
+            "仅当 is_spam 为 true，且该评论包含一个 3~10 字、高度专属于水军/薅羊毛/刷任务/无脑模板、绝不会出现在正常客户评论里的固定短语（如'惊喜分成'、'爬楼经验'、'小豆好帮手'）时，才填入 suggested_keyword；否则必须填空字符串 \"\"！\n"
+            "严禁提取产品名、通用夸赞词或日常词（如豆包、好用、厉害、强大、推荐、主播、视频、点赞、感谢、不错、支持、分享等一律不得提取）。\n\n"
             "请严格只输出 JSON 对象，格式如下，不要输出任何额外解释：\n"
-            '{"results": [{"id": 0, "is_spam": true, "is_high_intent": false, "reason": "简短原因(15字内)"}]}'
+            '{"results": [{"id": 0, "is_spam": true, "is_high_intent": false, "reason": "简短原因(15字内)", "suggested_keyword": ""}]}'
         )
 
         items_payload = [
@@ -134,6 +138,7 @@ class LLMReviewer:
                     is_spam=bool(row.get("is_spam", False)),
                     is_high_intent=bool(row.get("is_high_intent", False)),
                     reason=str(row.get("reason", "AI语义判定")).strip() or "AI语义判定",
+                    suggested_keyword=str(row.get("suggested_keyword", "") or "").strip(),
                 )
             return verdicts
         except Exception as exc:

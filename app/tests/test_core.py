@@ -338,3 +338,55 @@ class TestWebConsoleAndSchedule(unittest.TestCase):
             self.assertEqual(decisions[11].action, "SKIP")
             # 活跃账号 0-Token 直删
             self.assertEqual((decisions[12].action, decisions[12].source), ("DELETE", "RULE_KEYWORD"))
+
+    def test_auto_learn_keyword_promotion_and_safeguards(self) -> None:
+        import shutil
+        from src.config_loader import PROJECT_ROOT
+        from src.llm_reviewer import LLMVerdict
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_cfg = Path(tmp) / "config.yaml"
+            tmp_db = Path(tmp) / "learn.sqlite3"
+            shutil.copyfile(PROJECT_ROOT / "config.example.yaml", tmp_cfg)
+
+            cfg = load_config(tmp_cfg)
+            cfg.rules.auto_learn_keywords = True
+            cfg.rules.auto_learn_min_hits = 2
+            store = StateStore(db_path=tmp_db)
+
+            # 预存一条历史保留的真实客户评论，验证其内词汇绝不会被自动学成直删词
+            kept_real = CommentItem(99, "作品A", "真实用户", "你们的极速部署方案怎么收费？")
+            store.save_kept_decisions([ReviewDecision(kept_real, "KEEP", "LLM", "客户询价", is_high_intent=True)])
+
+            engine = FilterEngine(cfg, store, config_path=tmp_cfg)
+
+            # 模拟大模型分别提议：
+            # 1) 非法词（产品名 "豆包"、日常词 "非常推荐"、过短 "刷"、已出现在正常评论的 "极速部署"） -> 全部拦截
+            engine._maybe_learn_keyword("豆包", "豆包太好用了")
+            engine._maybe_learn_keyword("豆包", "豆包真不错")
+            engine._maybe_learn_keyword("非常推荐", "非常推荐大家试试")
+            engine._maybe_learn_keyword("非常推荐", "非常推荐这个")
+            engine._maybe_learn_keyword("极速部署", "极速部署刷单")
+            engine._maybe_learn_keyword("极速部署", "极速部署刷单2")
+            self.assertNotIn("豆包", cfg.rules.direct_delete_keywords)
+            self.assertNotIn("非常推荐", cfg.rules.direct_delete_keywords)
+            self.assertNotIn("极速部署", cfg.rules.direct_delete_keywords)
+
+            # 2) 合法高特征水军新词 "每日领福豆"：第 1 次仅记录候选不入库，第 2 次自动回填并写入 config.yaml
+            engine._maybe_learn_keyword("每日领福豆", "快来参与每日领福豆活动呀")
+            self.assertNotIn("每日领福豆", cfg.rules.direct_delete_keywords)
+
+            engine._maybe_learn_keyword("每日领福豆", "打卡每日领福豆赚零花")
+            self.assertIn("每日领福豆", cfg.rules.direct_delete_keywords)
+            # 验证已持久化落盘到 config.yaml
+            reloaded = load_config(tmp_cfg)
+            self.assertIn("每日领福豆", reloaded.rules.direct_delete_keywords)
+            # 后续遇到同词直接 0-Token 秒删
+            self.assertEqual(engine.hit_direct_delete_keyword("今天又是每日领福豆的一天"), "每日领福豆")
+
+            # 3) 若用户手动移除了该词，标为忽略后即使再提议 2 次也不会再自动加回
+            store.mark_removed_keywords_ignored(["每日领福豆"])
+            cfg.rules.direct_delete_keywords.remove("每日领福豆")
+            engine._maybe_learn_keyword("每日领福豆", "每日领福豆测试1")
+            engine._maybe_learn_keyword("每日领福豆", "每日领福豆测试2")
+            self.assertNotIn("每日领福豆", cfg.rules.direct_delete_keywords)

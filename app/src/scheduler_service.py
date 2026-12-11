@@ -226,7 +226,7 @@ class CleanerSchedulerService:
 
         notifier = Notifier(cfg.feishu)
         browser_mgr = BrowserManager(cfg.browser)
-        filter_engine = FilterEngine(cfg, self.store)
+        filter_engine = FilterEngine(cfg, self.store, config_path=self.config_path)
         cleaner = DouyinCommentCleaner(cfg, browser_mgr, filter_engine)
 
         del_status = "【开启删除】" if not cfg.cleaner.dry_run else "【关闭删除(仅识别记录)】"
@@ -426,11 +426,20 @@ class CleanerSchedulerService:
 
             r_in = payload.get("rules") or {}
             if r_in:
+                old_direct = set(cfg.rules.direct_delete_keywords)
                 for key in ("pure_emoji_tokens", "direct_delete_keywords", "ai_review_keywords"):
                     if key in r_in and isinstance(r_in[key], list):
                         setattr(cfg.rules, key, [str(x).strip() for x in r_in[key] if str(x).strip()])
+                if "direct_delete_keywords" in r_in and isinstance(r_in["direct_delete_keywords"], list):
+                    removed = list(old_direct - set(cfg.rules.direct_delete_keywords))
+                    if removed:
+                        self.store.mark_removed_keywords_ignored(removed)
                 if "review_all_new_in_stream_mode" in r_in:
                     cfg.rules.review_all_new_in_stream_mode = bool(r_in["review_all_new_in_stream_mode"])
+                if "auto_learn_keywords" in r_in:
+                    cfg.rules.auto_learn_keywords = bool(r_in["auto_learn_keywords"])
+                if "auto_learn_min_hits" in r_in:
+                    cfg.rules.auto_learn_min_hits = max(1, min(10, int(r_in["auto_learn_min_hits"])))
 
             l_in = payload.get("llm") or {}
             if l_in:
