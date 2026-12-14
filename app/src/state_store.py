@@ -221,6 +221,17 @@ class StateStore:
             rows = conn.execute(query, fingerprints).fetchall()
         return {row[0] for row in rows}
 
+    def remove_kept_fingerprints(self, fingerprints: List[str]) -> None:
+        """当历史保留的评论命中了新增的 0-Token 直删规则时，将其移出白名单缓存."""
+        if not fingerprints:
+            return
+        placeholders = ",".join("?" for _ in fingerprints)
+        with self._connect() as conn:
+            conn.execute(
+                f"DELETE FROM kept_comments WHERE fingerprint IN ({placeholders})",
+                fingerprints,
+            )
+
     def save_kept_decisions(self, decisions: List[ReviewDecision]) -> None:
         """将本页新判定为【保留】的评论写入白名单缓存，下次巡检直接跳过."""
         keep_items = [d for d in decisions if d.action == "KEEP"]

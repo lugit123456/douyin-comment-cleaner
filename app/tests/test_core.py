@@ -362,6 +362,22 @@ class TestWebConsoleAndSchedule(unittest.TestCase):
             self.assertEqual(d_no_llm[0].action, "KEEP")
             self.assertEqual((d_no_llm[1].action, d_no_llm[1].source), ("DELETE", "RULE_EMOJI_EXCESS"))
 
+            # 测试「历史老白名单重审」：以前旧版误放进 kept_comments 的多表情评论，启用新规则后必须能被重新揪出删除
+            old_cached_excess = CommentItem(
+                30,
+                "一人公司如何搭建一套客户管理系统",
+                "✨大漠孤烟直✨",
+                "讲解非常到位，我正在学习中[赞][赞][赞][赞]",
+            )
+            store.save_kept_decisions([ReviewDecision(old_cached_excess, "KEEP", "LLM", "旧版误保留")])
+            self.assertIn(old_cached_excess.fingerprint, store.get_kept_fingerprints([old_cached_excess.fingerprint]))
+
+            summary_recheck = RunSummary(dry_run=True, scan_mode="stream")
+            d_recheck = engine_no_llm.evaluate_page_comments([old_cached_excess], summary_recheck)
+            self.assertEqual((d_recheck[0].action, d_recheck[0].source), ("DELETE", "RULE_EMOJI_EXCESS"))
+            # 命中新规则后应顺手从 kept_comments 移出
+            self.assertNotIn(old_cached_excess.fingerprint, store.get_kept_fingerprints([old_cached_excess.fingerprint]))
+
     def test_auto_learn_keyword_promotion_and_safeguards(self) -> None:
         import shutil
         from src.config_loader import PROJECT_ROOT

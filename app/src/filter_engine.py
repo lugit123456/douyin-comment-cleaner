@@ -341,6 +341,7 @@ class FilterEngine:
 
         decisions_by_idx: dict[int, ReviewDecision] = {}
         need_llm_items: List[CommentItem] = []
+        evict_from_kept: List[str] = []
 
         for c in comments:
             # 0. 作者自评 / 置顶保护
@@ -354,7 +355,64 @@ class FilterEngine:
                 )
                 continue
 
-            # 1. 本地白名单缓存命中（上次已审保留，0 Token 直接跳过）
+            # 1~6. 第一层 0-Token 确定性规则（置于白名单缓存之前！这样新增关键词或表情上限规则后，历史老白名单里的水贴也能被重新揪出删除）
+            rule_decision: ReviewDecision | None = None
+            if self.is_pure_media_spam(c.content):
+                rule_decision = ReviewDecision(
+                    comment=c,
+                    action="DELETE",
+                    source="RULE_MEDIA",
+                    reason="纯动图/表情包评论",
+                )
+            elif self.is_pure_emoji_spam(c.content):
+                rule_decision = ReviewDecision(
+                    comment=c,
+                    action="DELETE",
+                    source="RULE_EMOJI",
+                    reason="纯表情刷屏无实质文字",
+                )
+            elif self.cfg.rules.max_emojis_before_delete > 0 and self.count_emojis(c.content) >= self.cfg.rules.max_emojis_before_delete:
+                emoji_cnt = self.count_emojis(c.content)
+                rule_decision = ReviewDecision(
+                    comment=c,
+                    action="DELETE",
+                    source="RULE_EMOJI_EXCESS",
+                    reason=f"含过多表情({emoji_cnt}个>={self.cfg.rules.max_emojis_before_delete}个)",
+                )
+            elif self.is_single_char_non_question_spam(c.content):
+                rule_decision = ReviewDecision(
+                    comment=c,
+                    action="DELETE",
+                    source="RULE_SHORT",
+                    reason="纯单字无意义敷衍评论",
+                )
+            else:
+                greeting_hit = self.hit_exact_greeting_or_noise(c.content)
+                if greeting_hit:
+                    rule_decision = ReviewDecision(
+                        comment=c,
+                        action="DELETE",
+                        source="RULE_GREETING",
+                        reason=f"无关问候/占位短句[{greeting_hit}]",
+                    )
+                else:
+                    direct_kw = self.hit_direct_delete_keyword(c.content)
+                    if direct_kw:
+                        rule_decision = ReviewDecision(
+                            comment=c,
+                            action="DELETE",
+                            source="RULE_KEYWORD",
+                            reason=f"命中强水词[{direct_kw}]",
+                        )
+
+            if rule_decision is not None:
+                summary.rule_delete_count += 1
+                decisions_by_idx[c.index_on_page] = rule_decision
+                if c.fingerprint in kept_cache:
+                    evict_from_kept.append(c.fingerprint)
+                continue
+
+            # 7. 本地白名单缓存命中（已通过最新本地规则且上次已审保留，0 Token 直接跳过不再调大模型）
             if c.fingerprint in kept_cache:
                 summary.cached_skip_count += 1
                 decisions_by_idx[c.index_on_page] = ReviewDecision(
@@ -365,78 +423,7 @@ class FilterEngine:
                 )
                 continue
 
-            # 2. 第一层规则：纯动图/表情包秒删（0 Token）
-            if self.is_pure_media_spam(c.content):
-                summary.rule_delete_count += 1
-                decisions_by_idx[c.index_on_page] = ReviewDecision(
-                    comment=c,
-                    action="DELETE",
-                    source="RULE_MEDIA",
-                    reason="纯动图/表情包评论",
-                )
-                continue
-
-            # 3. 第一层规则：纯表情刷屏秒删（0 Token）
-            if self.is_pure_emoji_spam(c.content):
-                summary.rule_delete_count += 1
-                decisions_by_idx[c.index_on_page] = ReviewDecision(
-                    comment=c,
-                    action="DELETE",
-                    source="RULE_EMOJI",
-                    reason="纯表情刷屏无实质文字",
-                )
-                continue
-
-            # 3.5 第一层规则：一句话中表情数量 >= 阈值（默认 3 个）直接秒删（0 Token）
-            emoji_limit = self.cfg.rules.max_emojis_before_delete
-            if emoji_limit > 0:
-                emoji_cnt = self.count_emojis(c.content)
-                if emoji_cnt >= emoji_limit:
-                    summary.rule_delete_count += 1
-                    decisions_by_idx[c.index_on_page] = ReviewDecision(
-                        comment=c,
-                        action="DELETE",
-                        source="RULE_EMOJI_EXCESS",
-                        reason=f"含过多表情({emoji_cnt}个>={emoji_limit}个)",
-                    )
-                    continue
-
-            # 4. 第一层规则：纯 1 个字且非问句秒删（0 Token）
-            if self.is_single_char_non_question_spam(c.content):
-                summary.rule_delete_count += 1
-                decisions_by_idx[c.index_on_page] = ReviewDecision(
-                    comment=c,
-                    action="DELETE",
-                    source="RULE_SHORT",
-                    reason="纯单字无意义敷衍评论",
-                )
-                continue
-
-            # 5. 第一层规则：纯无关问候/占位短句秒删（0 Token）
-            greeting_hit = self.hit_exact_greeting_or_noise(c.content)
-            if greeting_hit:
-                summary.rule_delete_count += 1
-                decisions_by_idx[c.index_on_page] = ReviewDecision(
-                    comment=c,
-                    action="DELETE",
-                    source="RULE_GREETING",
-                    reason=f"无关问候/占位短句[{greeting_hit}]",
-                )
-                continue
-
-            # 6. 第一层规则：强特征水词/极速版水军模板秒删（0 Token）
-            direct_kw = self.hit_direct_delete_keyword(c.content)
-            if direct_kw:
-                summary.rule_delete_count += 1
-                decisions_by_idx[c.index_on_page] = ReviewDecision(
-                    comment=c,
-                    action="DELETE",
-                    source="RULE_KEYWORD",
-                    reason=f"命中强水词[{direct_kw}]",
-                )
-                continue
-
-            # 7. 第二层：判断是否需要送中转站大模型审核（若已关闭大模型开关，则纯走关键词，未命中直删的直接保留）
+            # 8. 第二层：判断是否需要送中转站大模型审核（若已关闭大模型开关，则纯走关键词，未命中直删的直接保留）
             if not self.cfg.llm.enabled:
                 decisions_by_idx[c.index_on_page] = ReviewDecision(
                     comment=c,
@@ -507,8 +494,9 @@ class FilterEngine:
 
         ordered = [decisions_by_idx[c.index_on_page] for c in comments]
 
-        # 持久化本页新判定保留的白名单；
-        # 注意：仅在试运行 (dry_run=True) 时在此直接记拟删除日志；正式删除模式下必须等页面真实删除成功后再落库！
+        # 持久化本页新判定保留的白名单；若历史白名单中有评论命中了新增直删规则，将其移出白名单
+        if evict_from_kept:
+            self.store.remove_kept_fingerprints(evict_from_kept)
         self.store.save_kept_decisions(ordered)
         if summary.dry_run:
             self.store.log_deleted_decisions(ordered, dry_run=True)
