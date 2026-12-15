@@ -330,6 +330,31 @@ class DouyinCommentCleaner:
         except Exception:
             pass
 
+    def _is_bottom_marker_in_view(self, page: Page) -> bool:
+        """检测评论列表底部的『没有更多评论 / 暂无评论』提示是否已真正滚入当前视口（避免列表未加载完时误判）."""
+        try:
+            return bool(
+                page.evaluate(
+                    """() => {
+                        const markers = ['没有更多评论', '暂无评论', '暂无更多评论'];
+                        const vh = window.innerHeight || document.documentElement.clientHeight || 900;
+                        const nodes = Array.from(document.querySelectorAll('div, span, p'));
+                        for (const el of nodes) {
+                            if (el.children.length > 0) continue;
+                            const t = (el.innerText || '').trim();
+                            if (!markers.includes(t)) continue;
+                            const r = el.getBoundingClientRect();
+                            if (r.width > 0 && r.height > 0 && r.top >= 0 && r.top <= vh + 40) {
+                                return true;
+                            }
+                        }
+                        return false;
+                    }"""
+                )
+            )
+        except Exception:
+            return False
+
     def _detect_delete_error_toast(self, page: Page) -> str:
         """检测页面是否弹出了『服务器打瞌睡了 / 删除失败 / 操作频繁』等错误提示."""
         error_keywords = ["服务器打瞌睡了", "删除失败", "操作频繁", "操作太频繁", "请稍后再试", "网络异常"]
@@ -484,6 +509,13 @@ class DouyinCommentCleaner:
 
         if not checked_decisions:
             return [], ""
+        if len(checked_decisions) < len(batch_items):
+            logger.warning(
+                "⚠️ 本批计划勾选 %d 条水贴，实际成功勾选 %d 条（其余 %d 条节点可能已被页面回收或移除）",
+                len(batch_items),
+                len(checked_decisions),
+                len(batch_items) - len(checked_decisions),
+            )
 
         # 滚回页面最上方，点击「退出批量管理」左侧的工具栏「删除」按钮
         page.evaluate("window.scrollTo({ top: 0, behavior: 'smooth' })")
@@ -605,7 +637,7 @@ class DouyinCommentCleaner:
         has_batch_ui = self._has_batch_manage_button(page)
         if has_batch_ui and not summary.dry_run:
             if self._enter_batch_mode(page):
-                logger.info("✨ 已开启『批量管理』多选模式：将攒满最多 20 条水贴后一次性批量勾选删除！")
+                logger.info("✨ 已开启『批量管理』多选模式：将先完整扫描并记录待删水贴，扫描结束后再按每批 20 条统一批量删除（彻底杜绝边删边滚导致的翻页漏评）！")
             else:
                 has_batch_ui = False
 
@@ -692,6 +724,13 @@ class DouyinCommentCleaner:
                 ]
 
                 if not new_comments:
+                    if self._is_bottom_marker_in_view(page):
+                        logger.info(
+                            "《%s》已检测到页面底部「没有更多评论」，扫描结束（共扫描 %d 条评论）。",
+                            work_title,
+                            total_seen_rows,
+                        )
+                        break
                     if empty_scrolls >= 3:
                         logger.info("《%s》已滚动到底部无更多新评论（共扫描 %d 条评论）。", work_title, total_seen_rows)
                         break
@@ -728,13 +767,17 @@ class DouyinCommentCleaner:
 
                 if to_delete and not summary.dry_run:
                     if has_batch_ui:
+                        # 先仅入队、不中途删除！避免抖音后端 offset 游标因中途删评前移而跳过下方 ~20 条未加载评论
                         pending_batch_queue.extend(to_delete)
                         cap = self.cfg.cleaner.max_deletes_per_cycle
                         remain_cap = (cap - summary.actual_deleted_count) if cap > 0 else 999999
-                        # 攒满 20 条（或已触达本轮剩余删除配额）时立即一次性批量勾选删除！
-                        if len(pending_batch_queue) >= 20 or len(pending_batch_queue) >= remain_cap:
-                            if not _flush_pending_batch(force_all=False):
-                                break
+                        if len(pending_batch_queue) >= remain_cap:
+                            logger.info(
+                                "🛡️ 已扫描收集满 %d 条待删水贴（达到本轮安全上限 %d 条），停止继续下拉，立即开始批量删除！",
+                                len(pending_batch_queue),
+                                cap,
+                            )
+                            break
                     else:
                         # 无批量管理权限的普通号：走单条拟人删除兜底
                         actually_deleted_now: List[ReviewDecision] = []
@@ -792,8 +835,14 @@ class DouyinCommentCleaner:
                 page.mouse.wheel(0, random.randint(850, 1250))
                 human_delay(1.8, 2.8)
 
-            # 循环结束（到底 / 触及水位线 / 达到批次上限）时，把队列里剩余不足 20 条的水贴一并批量删干净！
+            # 扫描全部结束后，统一按每批最多 20 条依次勾选并批量删除，彻底避免边删边滚导致的漏评！
             if pending_batch_queue and not summary.dry_run and not abort_work:
+                logger.info(
+                    "📋 《%s》扫描完成（共 %d 条），共收集 %d 条待删水贴，开始按每批最多 20 条依次执行批量删除...",
+                    work_title,
+                    total_seen_rows,
+                    len(pending_batch_queue),
+                )
                 _flush_pending_batch(force_all=True)
         finally:
             if has_batch_ui and not summary.dry_run:
