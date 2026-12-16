@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import shutil
 from dataclasses import asdict, dataclass, field
+from datetime import date
 from pathlib import Path
 from typing import Any, Dict, List
 
@@ -22,6 +23,30 @@ LOGS_DIR = PROJECT_ROOT / "logs"
 class TargetWork:
     title_keyword: str
     enabled: bool = True
+    expires_at: str = ""  # 截止日期 "YYYY-MM-DD"（含当天 23:59 有效），空字符串表示长期有效
+
+    def parse_expire_date(self) -> date | None:
+        raw = (self.expires_at or "").strip()
+        if not raw:
+            return None
+        try:
+            return date.fromisoformat(raw[:10])
+        except ValueError:
+            return None
+
+    def is_expired(self, today: date | None = None) -> bool:
+        exp = self.parse_expire_date()
+        if exp is None:
+            return False
+        cur = today or date.today()
+        return cur > exp
+
+    def days_remaining(self, today: date | None = None) -> int | None:
+        exp = self.parse_expire_date()
+        if exp is None:
+            return None
+        cur = today or date.today()
+        return (exp - cur).days
 
 
 @dataclass
@@ -100,7 +125,7 @@ class AppConfig:
     def active_works(self) -> List[TargetWork]:
         return [
             w for w in self.target_works
-            if w.enabled and w.title_keyword and w.title_keyword.strip()
+            if w.enabled and w.title_keyword and w.title_keyword.strip() and not w.is_expired()
         ]
 
 
@@ -132,6 +157,7 @@ def load_config(config_path: Path | None = None) -> AppConfig:
         TargetWork(
             title_keyword=str(item.get("title_keyword", "")).strip(),
             enabled=bool(item.get("enabled", True)),
+            expires_at=str(item.get("expires_at", "") or "").strip(),
         )
         for item in works_raw
         if isinstance(item, dict)

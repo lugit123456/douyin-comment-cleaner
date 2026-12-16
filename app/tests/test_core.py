@@ -429,3 +429,66 @@ class TestWebConsoleAndSchedule(unittest.TestCase):
             engine._maybe_learn_keyword("每日领福豆", "每日领福豆测试1")
             engine._maybe_learn_keyword("每日领福豆", "每日领福豆测试2")
             self.assertNotIn("每日领福豆", cfg.rules.direct_delete_keywords)
+
+    def test_work_expiration_auto_disable_and_feishu_alert(self) -> None:
+        import shutil
+        from datetime import date, timedelta
+        from unittest.mock import patch
+        from src.config_loader import PROJECT_ROOT, TargetWork
+        from src.scheduler_service import CleanerSchedulerService
+
+        today = date.today()
+        yesterday_str = (today - timedelta(days=1)).isoformat()
+        today_str = today.isoformat()
+        future_str = (today + timedelta(days=14)).isoformat()
+
+        # 1) 截止日期边界判断：含当天有效，次日起视为过期，留空表示长期有效
+        self.assertTrue(TargetWork("已过期作品", True, yesterday_str).is_expired(today))
+        self.assertFalse(TargetWork("今日到期作品", True, today_str).is_expired(today))
+        self.assertFalse(TargetWork("未来2周作品", True, future_str).is_expired(today))
+        self.assertFalse(TargetWork("长期有效作品", True, "").is_expired(today))
+
+        # 2) 自动停跑 + 持久化 + 仅推送一次飞书提醒
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_cfg = Path(tmp) / "config.yaml"
+            shutil.copyfile(PROJECT_ROOT / "config.example.yaml", tmp_cfg)
+
+            svc = CleanerSchedulerService(config_path=tmp_cfg)
+            try:
+                svc.update_full_config(
+                    {
+                        "target_works": [
+                            {"title_keyword": "过期投流视频", "enabled": True, "expires_at": yesterday_str},
+                            {"title_keyword": "今日有效视频", "enabled": True, "expires_at": today_str},
+                            {"title_keyword": "两周有效视频", "enabled": True, "expires_at": future_str},
+                            {"title_keyword": "长期有效视频", "enabled": True, "expires_at": ""},
+                        ]
+                    }
+                )
+                cfg_before = load_config(tmp_cfg)
+                active_titles = [w.title_keyword for w in cfg_before.active_works]
+                self.assertNotIn("过期投流视频", active_titles)
+                self.assertIn("今日有效视频", active_titles)
+                self.assertIn("两周有效视频", active_titles)
+                self.assertIn("长期有效视频", active_titles)
+
+                with patch("src.scheduler_service.Notifier.notify_alert") as mock_alert:
+                    expired = svc.check_and_expire_works()
+                    self.assertEqual([w.title_keyword for w in expired], ["过期投流视频"])
+                    self.assertEqual(mock_alert.call_count, 1)
+                    alert_title, alert_msg = mock_alert.call_args[0]
+                    self.assertIn("到期", alert_title)
+                    self.assertIn("过期投流视频", alert_msg)
+
+                    # 已自动停用并落盘
+                    cfg_after = load_config(tmp_cfg)
+                    exp_item = [w for w in cfg_after.target_works if w.title_keyword == "过期投流视频"][0]
+                    self.assertFalse(exp_item.enabled)
+
+                    # 再次检查不会重复推送飞书提醒
+                    expired_again = svc.check_and_expire_works()
+                    self.assertEqual(expired_again, [])
+                    self.assertEqual(mock_alert.call_count, 1)
+            finally:
+                svc._stop_event.set()
+                svc.sleep_guard.set_active(False)

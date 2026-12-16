@@ -130,6 +130,7 @@ class CleanerSchedulerService:
         self.last_leads: List[Dict[str, str]] = []
         self.work_last_cleaned: Dict[str, float] = {}
         self.next_run_ts: float = 0.0
+        self._last_expire_check_ts: float = 0.0
         self._stop_event = threading.Event()
 
         cfg = load_config(self.config_path)
@@ -169,9 +170,52 @@ class CleanerSchedulerService:
         return shuffled
     def _has_valid_target_works(self, cfg: AppConfig) -> bool:
         return any(
-            w.enabled and w.title_keyword and not w.title_keyword.startswith("示例投流作品")
+            w.enabled
+            and w.title_keyword
+            and not w.title_keyword.startswith("示例投流作品")
+            and not w.is_expired()
             for w in cfg.target_works
         )
+
+    def check_and_expire_works(self) -> List[TargetWork]:
+        """检查已到达截止日期的投流作品：自动停用落盘并推送飞书到期提醒."""
+        newly_expired: List[TargetWork] = []
+        feishu_cfg = None
+        with self._lock:
+            cfg = load_config(self.config_path)
+            for w in cfg.target_works:
+                if (
+                    w.enabled
+                    and w.title_keyword
+                    and not w.title_keyword.startswith("示例投流作品")
+                    and w.is_expired()
+                ):
+                    w.enabled = False
+                    newly_expired.append(w)
+            if newly_expired:
+                save_config(cfg, self.config_path)
+                feishu_cfg = cfg.feishu
+
+        if newly_expired:
+            lines: List[str] = []
+            for w in newly_expired:
+                logger.info(
+                    "⏰ 投流作品《%s》已于 %s 到期，已自动停止巡检（如需继续投流，请在控制台延长截止日期）。",
+                    w.title_keyword,
+                    w.expires_at,
+                )
+                lines.append(f"- 《{w.title_keyword}》（截止日期：{w.expires_at}）")
+            if feishu_cfg is not None:
+                msg = (
+                    "以下投流作品已到达设定截止日期，系统已自动停止评论区巡检：\n"
+                    + "\n".join(lines)
+                    + "\n\n如客户继续投流，请打开清评控制台重新选择时长（如 1周 / 2周）即可恢复巡检。"
+                )
+                try:
+                    Notifier(feishu_cfg).notify_alert("投流清评任务已到期自动停跑", msg)
+                except Exception as exc:
+                    logger.warning("发送作品到期飞书提醒异常: %s", exc)
+        return newly_expired
 
     def _apply_sleep_policy(self, cfg: AppConfig) -> None:
         should_prevent = cfg.cleaner.auto_enabled and cfg.cleaner.prevent_sleep
@@ -190,6 +234,14 @@ class CleanerSchedulerService:
     def _loop(self) -> None:
         while not self._stop_event.is_set():
             time.sleep(2.0)
+            now_ts = time.time()
+            if now_ts - self._last_expire_check_ts >= 60.0:
+                self._last_expire_check_ts = now_ts
+                try:
+                    self.check_and_expire_works()
+                except Exception as exc:
+                    logger.debug("定时检查作品到期异常: %s", exc)
+
             cfg = load_config(self.config_path)
             self._apply_sleep_policy(cfg)
 
@@ -220,6 +272,7 @@ class CleanerSchedulerService:
             return
 
         self.state = "running"
+        self.check_and_expire_works()
         cfg = load_config(self.config_path)
         if headed:
             cfg.browser.headless = False
@@ -282,9 +335,10 @@ class CleanerSchedulerService:
     def trigger_run_now(self, headed: bool = False) -> tuple[bool, str]:
         if self.state != "idle":
             return False, "当前正在执行任务或等待扫码中，请稍候"
+        self.check_and_expire_works()
         cfg = load_config(self.config_path)
         if not self._has_valid_target_works(cfg):
-            return False, "请先在页面配置并启用至少 1 条投流作品标题！"
+            return False, "请先在页面配置并启用至少 1 条未到期的投流作品标题！"
         threading.Thread(
             target=self._execute_cleaning_job,
             kwargs={"headed": headed},
@@ -345,6 +399,8 @@ class CleanerSchedulerService:
         """一键开启 / 暂停自动定时执行."""
         with self._lock:
             cfg = load_config(self.config_path)
+            old_auto = cfg.cleaner.auto_enabled
+            old_interval = cfg.cleaner.interval_minutes
             cfg.cleaner.auto_enabled = auto_enabled
             save_config(cfg, self.config_path)
             self._apply_sleep_policy(cfg)
@@ -381,6 +437,7 @@ class CleanerSchedulerService:
                     TargetWork(
                         title_keyword=str(w.get("title_keyword", "")).strip(),
                         enabled=bool(w.get("enabled", True)),
+                        expires_at=str(w.get("expires_at", "") or "").strip()[:10],
                     )
                     for w in payload["target_works"]
                     if isinstance(w, dict)

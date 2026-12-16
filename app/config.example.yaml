@@ -6,10 +6,13 @@
 # 1. 目标清理作品配置（指定 1~2 条正在投流的作品）
 target_works:
   # 填入作品标题中包含的关键词（建议填前 5~10 个字，能唯一匹配到该视频即可）
+  # expires_at: 截止日期 "YYYY-MM-DD"（含当天全天有效），留空 "" 表示长期有效
   - title_keyword: "示例投流作品标题一"
     enabled: true
+    expires_at: ""
   - title_keyword: "示例投流作品标题二"
     enabled: false
+    expires_at: ""
 
 # 2. 扫描与运行模式配置
 cleaner:

@@ -43,38 +43,146 @@
     return resp.json();
   }
 
-  // ==================== 动态多作品列表管理 ====================
+  // ==================== 动态多作品列表管理（含快捷时长 + 截止日期） ====================
+  function calcDateOffsetStr(days) {
+    const d = new Date();
+    d.setHours(0, 0, 0, 0);
+    d.setDate(d.getDate() + days);
+    const y = d.getFullYear();
+    const m = String(d.getMonth() + 1).padStart(2, "0");
+    const day = String(d.getDate()).padStart(2, "0");
+    return `${y}-${m}-${day}`;
+  }
+
+  function calcDaysRemaining(dateStr) {
+    if (!dateStr) return null;
+    const parts = String(dateStr).slice(0, 10).split("-");
+    if (parts.length !== 3) return null;
+    const exp = new Date(Number(parts[0]), Number(parts[1]) - 1, Number(parts[2]));
+    if (Number.isNaN(exp.getTime())) return null;
+    const today = new Date();
+    today.setHours(0, 0, 0, 0);
+    return Math.round((exp.getTime() - today.getTime()) / 86400000);
+  }
+
+  function updateRowExpireVisual(row) {
+    const dateVal = (row.querySelector(".work-expire-inp").value || "").trim();
+    const badge = row.querySelector(".expire-badge");
+    const days = calcDaysRemaining(dateVal);
+    row.classList.remove("is-expired");
+    if (days === null) {
+      badge.className = "expire-badge exp-forever";
+      badge.textContent = "长期有效";
+    } else if (days < 0) {
+      row.classList.add("is-expired");
+      badge.className = "expire-badge exp-over";
+      badge.textContent = `已到期 (${dateVal})`;
+    } else if (days === 0) {
+      badge.className = "expire-badge exp-soon";
+      badge.textContent = "今日到期";
+    } else if (days <= 2) {
+      badge.className = "expire-badge exp-soon";
+      badge.textContent = `剩 ${days} 天`;
+    } else {
+      badge.className = "expire-badge exp-ok";
+      badge.textContent = `剩 ${days} 天`;
+    }
+  }
+
   function refreshActiveWorksBadge() {
     const rows = document.querySelectorAll("#worksListContainer .work-item-row");
     let activeCnt = 0;
     rows.forEach((row, idx) => {
       row.querySelector(".work-idx").textContent = `#${idx + 1}`;
+      updateRowExpireVisual(row);
       const chk = row.querySelector(".work-chk");
       const inp = row.querySelector(".work-inp");
-      if (chk.checked && inp.value.trim()) activeCnt++;
+      const days = calcDaysRemaining((row.querySelector(".work-expire-inp").value || "").trim());
+      if (chk.checked && inp.value.trim() && (days === null || days >= 0)) activeCnt++;
     });
     $("activeWorksCountBadge").textContent = `已启用 ${activeCnt} 个`;
   }
 
-  function appendWorkRow(titleKeyword = "", enabled = true) {
+  function appendWorkRow(titleKeyword = "", enabled = true, expiresAt = "") {
     const cleanTitle = titleKeyword.startsWith("示例投流作品") ? "" : titleKeyword;
+    const cleanDate = String(expiresAt || "").trim().slice(0, 10);
+    const presetVal = !cleanDate
+      ? ""
+      : cleanDate === calcDateOffsetStr(14)
+      ? "14"
+      : cleanDate === calcDateOffsetStr(7)
+      ? "7"
+      : cleanDate === calcDateOffsetStr(21)
+      ? "21"
+      : cleanDate === calcDateOffsetStr(28)
+      ? "28"
+      : cleanDate === calcDateOffsetStr(3)
+      ? "3"
+      : "custom";
+
     const container = $("worksListContainer");
     const row = document.createElement("div");
     row.className = "work-item-row";
     row.innerHTML = `
-      <span class="work-idx">#1</span>
-      <label class="check-inline" title="勾选后参与自动巡检">
-        <input type="checkbox" class="work-chk" ${enabled ? "checked" : ""} /> 启用
-      </label>
-      <input type="text" class="input work-inp" value="${escapeHtml(cleanTitle)}" placeholder="输入视频标题关键词（如前 6~10 个字）..." />
-      <button type="button" class="btn-icon-del" title="移除该作品">✕</button>
+      <div class="work-row-main">
+        <span class="work-idx">#1</span>
+        <label class="check-inline" title="勾选后参与自动巡检">
+          <input type="checkbox" class="work-chk" ${enabled ? "checked" : ""} /> 启用
+        </label>
+        <input type="text" class="input work-inp" value="${escapeHtml(cleanTitle)}" placeholder="输入视频标题关键词（如前 6~10 个字）..." />
+        <button type="button" class="btn-icon-del" title="移除该作品">✕</button>
+      </div>
+      <div class="work-row-expire">
+        <span>有效期：</span>
+        <select class="input work-duration-sel" title="快捷设置执行时长">
+          <option value="" ${presetVal === "" ? "selected" : ""}>长期有效</option>
+          <option value="3" ${presetVal === "3" ? "selected" : ""}>3 天</option>
+          <option value="7" ${presetVal === "7" ? "selected" : ""}>1 周</option>
+          <option value="14" ${presetVal === "14" ? "selected" : ""}>2 周</option>
+          <option value="21" ${presetVal === "21" ? "selected" : ""}>3 周</option>
+          <option value="28" ${presetVal === "28" ? "selected" : ""}>4 周</option>
+          <option value="custom" ${presetVal === "custom" ? "selected" : ""}>指定截止日</option>
+        </select>
+        <input type="date" class="input work-expire-inp" value="${escapeHtml(cleanDate)}" title="截止日期（含当天全天有效，留空表示长期有效）" />
+        <span class="expire-badge exp-forever">长期有效</span>
+      </div>
     `;
-    row.querySelector(".work-chk").addEventListener("change", refreshActiveWorksBadge);
-    row.querySelector(".work-inp").addEventListener("input", refreshActiveWorksBadge);
+    const chkEl = row.querySelector(".work-chk");
+    const inpEl = row.querySelector(".work-inp");
+    const selEl = row.querySelector(".work-duration-sel");
+    const dateEl = row.querySelector(".work-expire-inp");
+
+    chkEl.addEventListener("change", refreshActiveWorksBadge);
+    inpEl.addEventListener("input", refreshActiveWorksBadge);
+    selEl.addEventListener("change", () => {
+      const v = selEl.value;
+      const wasExpired = row.classList.contains("is-expired");
+      if (v === "") {
+        dateEl.value = "";
+        if (wasExpired) chkEl.checked = true;
+      } else if (v !== "custom") {
+        dateEl.value = calcDateOffsetStr(parseInt(v, 10));
+        if (wasExpired) chkEl.checked = true;
+      } else if (!dateEl.value) {
+        dateEl.value = calcDateOffsetStr(14);
+      }
+      refreshActiveWorksBadge();
+    });
+    dateEl.addEventListener("change", () => {
+      const wasExpired = row.classList.contains("is-expired");
+      if (!dateEl.value) {
+        selEl.value = "";
+      } else {
+        selEl.value = "custom";
+        const d = calcDaysRemaining(dateEl.value);
+        if (wasExpired && d !== null && d >= 0) chkEl.checked = true;
+      }
+      refreshActiveWorksBadge();
+    });
     row.querySelector(".btn-icon-del").addEventListener("click", () => {
       row.remove();
       if (container.children.length === 0) {
-        appendWorkRow("", true);
+        appendWorkRow("", true, calcDateOffsetStr(14));
       }
       refreshActiveWorksBadge();
     });
@@ -85,8 +193,11 @@
   function renderWorksForm(works) {
     const container = $("worksListContainer");
     container.innerHTML = "";
-    const list = Array.isArray(works) && works.length > 0 ? works : [{ title_keyword: "", enabled: true }];
-    list.forEach((w) => appendWorkRow(w.title_keyword || "", w.enabled !== false));
+    const list =
+      Array.isArray(works) && works.length > 0
+        ? works
+        : [{ title_keyword: "", enabled: true, expires_at: calcDateOffsetStr(14) }];
+    list.forEach((w) => appendWorkRow(w.title_keyword || "", w.enabled !== false, w.expires_at || ""));
   }
 
   function collectWorksForm() {
@@ -95,8 +206,9 @@
     rows.forEach((row) => {
       const title = row.querySelector(".work-inp").value.trim();
       const enabled = row.querySelector(".work-chk").checked;
+      const expires_at = (row.querySelector(".work-expire-inp").value || "").trim().slice(0, 10);
       if (title) {
-        out.push({ title_keyword: title, enabled });
+        out.push({ title_keyword: title, enabled, expires_at });
       }
     });
     return out;
@@ -384,7 +496,7 @@
   }
 
   // ==================== 事件绑定 ====================
-  $("btnAddWork").addEventListener("click", () => appendWorkRow("", true));
+  $("btnAddWork").addEventListener("click", () => appendWorkRow("", true, calcDateOffsetStr(14)));
 
   $("filterWorkSelect").addEventListener("change", (e) => {
     delWorkFilter = e.target.value;
