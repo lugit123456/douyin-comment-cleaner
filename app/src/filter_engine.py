@@ -264,12 +264,20 @@ class FilterEngine:
                 min_hits,
             )
 
+    def contains_media_spam(self, text: str) -> bool:
+        """判断评论中是否包含动图/表情包/图片（无论是否附带文字，只要带动图一律命中）."""
+        raw = (text or "").strip()
+        if not raw:
+            return False
+        raw_lower = raw.lower()
+        return any(token.lower() in raw_lower for token in _MEDIA_ONLY_TOKENS)
+
     def is_pure_media_spam(self, text: str) -> bool:
         """判断是否整条评论仅为动图/表情包/图片（允许前置 @某人），不含任何实质文字."""
         raw = _strip_mention_prefix(text)
         if not raw:
             return False
-        if not any(token in raw for token in _MEDIA_ONLY_TOKENS):
+        if not self.contains_media_spam(raw):
             return False
         return _strip_emojis_and_punct(raw, self.cfg.rules.pure_emoji_tokens) == ""
 
@@ -357,12 +365,12 @@ class FilterEngine:
 
             # 1~6. 第一层 0-Token 确定性规则（置于白名单缓存之前！这样新增关键词或表情上限规则后，历史老白名单里的水贴也能被重新揪出删除）
             rule_decision: ReviewDecision | None = None
-            if self.is_pure_media_spam(c.content):
+            if self.contains_media_spam(c.content):
                 rule_decision = ReviewDecision(
                     comment=c,
                     action="DELETE",
                     source="RULE_MEDIA",
-                    reason="纯动图/表情包评论",
+                    reason="评论包含动图/表情包",
                 )
             elif self.is_pure_emoji_spam(c.content):
                 rule_decision = ReviewDecision(

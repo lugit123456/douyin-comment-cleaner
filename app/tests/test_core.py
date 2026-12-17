@@ -378,6 +378,14 @@ class TestWebConsoleAndSchedule(unittest.TestCase):
             # 命中新规则后应顺手从 kept_comments 移出
             self.assertNotIn(old_cached_excess.fingerprint, store.get_kept_fingerprints([old_cached_excess.fingerprint]))
 
+            # 只要评论里带有动图/表情包（哪怕附带正常文字），一律 0-Token 直删
+            text_with_gif = CommentItem(20, "作品A", "U20", "讲得不错 [动图]")
+            normal_with_emoji = CommentItem(21, "作品A", "U21", "讲得不错[赞]")
+            summary_gif = RunSummary(dry_run=True, scan_mode="stream")
+            d_gif = engine_no_llm.evaluate_page_comments([text_with_gif, normal_with_emoji], summary_gif)
+            self.assertEqual((d_gif[0].action, d_gif[0].source), ("DELETE", "RULE_MEDIA"))
+            self.assertEqual((d_gif[1].action, d_gif[1].source), ("KEEP", "RULE_PASS"))
+
     def test_auto_learn_keyword_promotion_and_safeguards(self) -> None:
         import shutil
         from src.config_loader import PROJECT_ROOT

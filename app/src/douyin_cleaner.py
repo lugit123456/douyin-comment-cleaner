@@ -67,7 +67,7 @@ _EXTRACT_UNSEEN_COMMENTS_JS = """
         return out.replace(/\\s+/g, ' ').trim();
     };
 
-    const hasCommentMedia = (row, userEl, opsEl) => {
+    const hasCommentMedia = (row, userEl, opsEl, textEl) => {
         const mediaNodes = Array.from(row.querySelectorAll('img, video, canvas'));
         for (const m of mediaNodes) {
             if (userEl && userEl.contains(m)) continue;
@@ -76,11 +76,22 @@ _EXTRACT_UNSEEN_COMMENTS_JS = """
             if (m.closest('[class*="avatar"], [class*="Avatar"], [class*="badge"], [class*="icon-"]')) {
                 continue;
             }
-            const cls = String(m.className || '').toLowerCase();
-            const src = String(m.getAttribute('src') || m.getAttribute('data-src') || '').toLowerCase();
-            const alt = String(m.getAttribute('alt') || '').trim();
             const rect = m.getBoundingClientRect();
             if (rect.width === 0 && rect.height === 0) continue;
+            const alt = String(m.getAttribute('alt') || '').trim();
+            const dataType = String(m.getAttribute('data-type') || '').trim();
+            // 排除正文内联的小型抖音方括号表情（如 <img data-type="[赞]" alt="[赞]">，通常 <= 28px）
+            if (
+                textEl &&
+                textEl.contains(m) &&
+                (dataType.startsWith('[') || alt.startsWith('[')) &&
+                rect.width <= 32 &&
+                rect.height <= 32
+            ) {
+                continue;
+            }
+            const cls = String(m.className || '').toLowerCase();
+            const src = String(m.getAttribute('src') || m.getAttribute('data-src') || '').toLowerCase();
             if (
                 m.tagName.toLowerCase() === 'video' ||
                 m.tagName.toLowerCase() === 'canvas' ||
@@ -155,9 +166,13 @@ _EXTRACT_UNSEEN_COMMENTS_JS = """
         const isPinned = tags.some(t => t.includes('置顶'));
         const pubTime = timeEl ? (timeEl.innerText || '').trim() : '';
         let content = extractRichText(textEl);
-        const mediaOnly = !content && hasCommentMedia(row, userEl, opsEl);
-        if (mediaOnly) {
-            content = '[动图]';
+        const hasMedia = hasCommentMedia(row, userEl, opsEl, textEl);
+        if (hasMedia) {
+            if (!content) {
+                content = '[动图]';
+            } else if (!content.includes('[动图]')) {
+                content = `${content} [动图]`;
+            }
         }
 
         row.setAttribute('data-agy-seen', '1');
@@ -490,8 +505,9 @@ class DouyinCommentCleaner:
                 cb_missing += 1
                 continue
             try:
-                cb.scroll_into_view_if_needed()
-                human_delay(0.12, 0.25)
+                # 滚到屏幕正中央再点击，避免被抖音顶部悬浮工具栏遮挡导致点击未生效
+                cb.evaluate("el => el.scrollIntoView({ block: 'center', behavior: 'instant' })")
+                human_delay(0.15, 0.28)
                 already = cb.evaluate("el => el.className.includes('douyin-creator-interactive-checkbox-checked')")
                 if not already:
                     cb.click()
