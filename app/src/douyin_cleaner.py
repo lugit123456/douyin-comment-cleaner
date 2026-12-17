@@ -476,13 +476,18 @@ class DouyinCommentCleaner:
         self._clear_checked_boxes(page)
 
         checked_decisions: List[ReviewDecision] = []
+        row_missing = 0
+        cb_missing = 0
+        click_failed = 0
         for pos, d in enumerate(batch_items, start=1):
             rid = d.comment.index_on_page
             row_loc = page.locator(f"[data-agy-row-id='{rid}']").first
             if row_loc.count() == 0:
+                row_missing += 1
                 continue
             cb = row_loc.locator(".douyin-creator-interactive-checkbox").first
             if cb.count() == 0:
+                cb_missing += 1
                 continue
             try:
                 cb.scroll_into_view_if_needed()
@@ -503,23 +508,35 @@ class DouyinCommentCleaner:
                     checked_decisions.append(d)
                     if pos % 6 == 0:
                         human_delay(0.45, 0.9)
+                else:
+                    click_failed += 1
             except Exception as exc:
+                click_failed += 1
                 logger.debug("勾选第 %d 条复选框跳过: %s", pos, exc)
                 continue
 
         if not checked_decisions:
+            logger.warning(
+                "⚠️ 本批 %d 条待删水贴未能勾选到任何复选框（节点消失=%d, 无复选框=%d, 点击未生效=%d），已跳过本批。",
+                len(batch_items),
+                row_missing,
+                cb_missing,
+                click_failed,
+            )
             return [], ""
         if len(checked_decisions) < len(batch_items):
             logger.warning(
-                "⚠️ 本批计划勾选 %d 条水贴，实际成功勾选 %d 条（其余 %d 条节点可能已被页面回收或移除）",
+                "⚠️ 本批计划勾选 %d 条水贴，实际成功勾选 %d 条（节点消失=%d, 无复选框=%d, 点击未生效=%d）",
                 len(batch_items),
                 len(checked_decisions),
-                len(batch_items) - len(checked_decisions),
+                row_missing,
+                cb_missing,
+                click_failed,
             )
 
-        # 滚回页面最上方，点击「退出批量管理」左侧的工具栏「删除」按钮
-        page.evaluate("window.scrollTo({ top: 0, behavior: 'smooth' })")
-        human_delay(0.75, 1.25)
+        # 立即滚回页面最上方（长列表用 instant 避免 smooth 滚动未到位就点击），点击「退出批量管理」左侧工具栏「删除」按钮
+        page.evaluate("window.scrollTo(0, 0)")
+        human_delay(0.6, 1.0)
 
         top_del_btn = page.locator(
             "button.douyin-creator-interactive-button:has-text('删除'):not([disabled])"
@@ -541,26 +558,35 @@ class DouyinCommentCleaner:
         if confirm_btn.count() == 0 or not confirm_btn.is_visible():
             return [], "未找到批量确认弹窗中的『删除/确定』按钮"
 
-        first_rid = checked_decisions[0].comment.index_on_page
+        checked_rids = [d.comment.index_on_page for d in checked_decisions]
         confirm_btn.click()
 
-        # 等待最多 3.8 秒，校验无错误 Toast 且已选中的水贴节点真正从 DOM 中移除
-        deadline = time.time() + 3.8
+        # 等待最多 7.5 秒，校验无错误 Toast 且已勾选的水贴节点真正从 DOM 中移除（按全部勾选行统计，避免单行异常误判整批）
+        start_ts = time.time()
+        deadline = start_ts + 7.5
+        removed_set: Set[int] = set()
         while time.time() < deadline:
-            time.sleep(0.4)
+            time.sleep(0.45)
             err_toast = self._detect_delete_error_toast(page)
             if err_toast:
                 return [], err_toast
-            if page.locator(f"[data-agy-row-id='{first_rid}']").count() == 0:
+            removed_set = {
+                rid for rid in checked_rids if page.locator(f"[data-agy-row-id='{rid}']").count() == 0
+            }
+            if len(removed_set) == len(checked_rids):
                 human_delay(1.0, 1.8)
                 return checked_decisions, ""
+            if removed_set and (time.time() - start_ts) >= 4.5:
+                human_delay(0.8, 1.4)
+                return [d for d in checked_decisions if d.comment.index_on_page in removed_set], ""
 
         err_toast = self._detect_delete_error_toast(page)
         if err_toast:
             return [], err_toast
-        if page.locator(f"[data-agy-row-id='{first_rid}']").count() > 0:
-            return [], "点击确认后评论节点仍未消失（可能触发接口限流）"
-        return checked_decisions, ""
+        removed_list = [d for d in checked_decisions if page.locator(f"[data-agy-row-id='{d.comment.index_on_page}']").count() == 0]
+        if removed_list:
+            return removed_list, ""
+        return [], "点击确认后评论节点在 7.5 秒内仍未消失（接口响应缓慢或暂时限流）"
 
     def delete_single_comment(self, page: Page, decision: ReviewDecision) -> tuple[bool, str]:
         """单条拟人删除并严格校验是否真实从 DOM 移除（仅用于无批量管理权限的普通号兜底）."""
@@ -661,6 +687,14 @@ class DouyinCommentCleaner:
                 del pending_batch_queue[:max_take]
 
                 done_list, err_msg = self.execute_batch_20_delete(page, chunk)
+                # 若未弹出明确风控 Toast（仅接口响应慢/未及时消失），冷静 6~8 秒后自动重试一次本批
+                if not done_list and err_msg and not any(
+                    k in err_msg for k in ("服务器打瞌睡了", "操作频繁", "操作太频繁")
+                ):
+                    logger.warning("⚠️ 本批批量删除首次未确认（%s），等待 6~8 秒后自动重试一次...", err_msg)
+                    human_delay(6.0, 8.0)
+                    done_list, err_msg = self.execute_batch_20_delete(page, chunk)
+
                 if done_list:
                     summary.actual_deleted_count += len(done_list)
                     deleted_in_work += len(done_list)
@@ -670,7 +704,11 @@ class DouyinCommentCleaner:
                         len(done_list),
                         summary.actual_deleted_count,
                     )
-                    human_delay(1.2, 2.4)
+                    # 多批连续删除间拉开 3.5~5.5 秒间隔，避免连续 20 条批删触发抖音短时接口限流
+                    if pending_batch_queue:
+                        human_delay(3.5, 5.5)
+                    else:
+                        human_delay(1.2, 2.2)
                 if err_msg:
                     logger.error("⚠️ 批量删除未能完成：%s", err_msg)
                     if "服务器打瞌睡了" in err_msg or "频繁" in err_msg or "限流" in err_msg:
